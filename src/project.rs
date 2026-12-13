@@ -342,7 +342,7 @@ impl Project {
             control,
         )
         .await
-        .map_err(|_| "Source upload unconfirmed")?;
+        .map_err(|reason| format!("Source upload unconfirmed. {reason}"))?;
         if let Some(active) = claim {
             steps::Budget::checkpoint(plan.budget, active.checkpoint(&report.task_id, true))
                 .await?;
