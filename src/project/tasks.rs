@@ -48,6 +48,16 @@ struct Status {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Cancel {
+    #[schemars(regex(pattern = "^[a-f0-9]{32}$"))]
+    task_id: String,
+    /// Also request cooperative cancellation if the task is already running.
+    #[serde(default)]
+    allow_running: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Page {
     /// Use next_before from a prior page to get older tasks.
     #[schemars(regex(pattern = "^[a-f0-9]{32}$"))]
@@ -76,6 +86,9 @@ enum Cleanup {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct Summary {
+    /// A stop was requested. Only the terminal state and cleanup prove the outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancel_requested: Option<bool>,
     task_id: String,
     project: String,
     /// Service that submitted the task, distinct from the plan runner.
@@ -98,6 +111,8 @@ struct List {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancel_request: Option<bool>,
     state: State,
     step: Option<String>,
     cleanup: Cleanup,
@@ -358,7 +373,7 @@ impl Submitter {
     }
 
     #[tool(
-        description = "Cancel a task only while it is queued. A claimed task cannot be cancelled here. Check cell_task_status after a conflict or lost reply.",
+        description = "Cancel queued work. With allow_running=true, also request a cooperative stop of your running task. A pending request can lose a race with completion. A successful reply alone does not confirm a stop. Check cell_task_status for terminal state and cleanup.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -368,10 +383,18 @@ impl Submitter {
     )]
     async fn cancel_cell_task(
         &self,
-        Parameters(input): Parameters<Lookup>,
+        Parameters(input): Parameters<Cancel>,
     ) -> Result<Json<Detail>, String> {
         let path = format!("{}/cancel", task(&input.task_id)?);
-        self.change(&input.task_id, &path, json!({})).await
+        let body = if input.allow_running {
+            json!({"allow_running":true})
+        } else {
+            json!({})
+        };
+        let Json(mut ack) = self.change(&input.task_id, &path, body).await?;
+        ack.live_log = None;
+        ack.report_omitted = Some(ack.report.take().is_some());
+        Ok(Json(ack))
     }
 }
 
@@ -539,6 +562,27 @@ mod tests {
                 assert!(matches!(result.unwrap().0.summary.state, State::Succeeded));
             }
         }
+    }
+
+    #[test]
+    fn running_cancel_requires_an_explicit_boolean() {
+        let mut value = json!({"task_id":"a".repeat(32)});
+        assert!(
+            !serde_json::from_value::<Cancel>(value.clone())
+                .unwrap()
+                .allow_running
+        );
+        value["allow_running"] = json!(true);
+        assert!(
+            serde_json::from_value::<Cancel>(value.clone())
+                .unwrap()
+                .allow_running
+        );
+        value["allow_running"] = json!("true");
+        assert!(serde_json::from_value::<Cancel>(value).is_err());
+        let schema = json!(schemars::schema_for!(Cancel));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["allow_running"]["default"], false);
     }
 
     #[test]

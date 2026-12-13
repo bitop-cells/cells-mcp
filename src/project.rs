@@ -139,6 +139,9 @@ struct Artifact {
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct Report {
+    /// The executor stopped at a checkpoint. Check cleanup separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cancelled: bool,
     task_id: String,
     revision: String,
     sha256: String,
@@ -151,6 +154,11 @@ struct Report {
     failure: Option<String>,
     cleanup_verified: bool,
     cleanup_error: Option<String>,
+}
+
+// Keep a failure already observed before a stop during collection.
+fn can_cancel(steps: &[Step], missing: &[ArtifactIssue]) -> bool {
+    missing.is_empty() && steps.iter().all(|s| s.exit_code.is_none_or(|c| c == 0))
 }
 
 fn hex(value: &str, len: usize) -> bool {
@@ -324,9 +332,20 @@ impl Project {
         claim: Option<&worker::Active>,
     ) -> Result<(), String> {
         let m = &self.manifest;
-        transfer::upload(guest, &plan.upload, &self.source, &m.sha256, plan.budget)
-            .await
-            .map_err(|_| "Source upload unconfirmed")?;
+        let control = claim.map(|c| (c, report.task_id.as_str()));
+        transfer::upload(
+            guest,
+            &plan.upload,
+            &self.source,
+            &m.sha256,
+            plan.budget,
+            control,
+        )
+        .await
+        .map_err(|_| "Source upload unconfirmed")?;
+        if let Some(active) = claim {
+            active.checkpoint(&report.task_id, true).await?;
+        }
         steps::Budget::ensure_time(plan.budget)?;
         let unpack = guest
             .exec(
@@ -345,6 +364,9 @@ impl Project {
                     active.progress(&report.task_id, script, index, 0, ""),
                 )
                 .await?;
+                if active.stopped() {
+                    return Err(worker::CANCELLED.into());
+                }
                 Some((active, report.task_id.as_str(), announced))
             } else {
                 None
@@ -362,8 +384,9 @@ impl Project {
         }
         // A failing test may have a useful report. Collect declared files only.
         for (name, keys) in m.artifacts.iter().zip(&plan.downloads) {
-            let data = match transfer::download(guest, keys, name, plan.budget).await {
+            let data = match transfer::download(guest, keys, name, plan.budget, control).await {
                 Ok(bytes) => bytes,
+                Err(reason) if claim.is_some_and(worker::Active::stopped) => return Err(reason),
                 Err(reason) => {
                     report.missing.push(ArtifactIssue {
                         name: name.clone(),
@@ -413,6 +436,7 @@ impl Project {
         .map_err(|_| "Storage interrupted")?
         .map_err(|_| "Cell journal unavailable")?;
         let mut report = Report {
+            cancelled: false,
             task_id: id.into(),
             revision: m.revision.clone(),
             sha256: m.sha256.clone(),
@@ -427,7 +451,11 @@ impl Project {
             cleanup_error: None,
         };
         if let Err(error) = self.run_steps(&guest, plan, &mut report, claim).await {
-            report.failure = Some(error);
+            if claim.is_some_and(worker::Active::stopped) {
+                report.cancelled = can_cancel(&report.steps, &report.missing);
+            } else {
+                report.failure = Some(error);
+            }
         }
         // Preserve results even if the delete reply is lost. A separate
         // write-once receipt is the only evidence of verified cleanup.

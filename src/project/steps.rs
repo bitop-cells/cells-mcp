@@ -240,9 +240,29 @@ async fn observe<F: Future<Output = Result<Value, job::OperationError>> + Send>(
                 active.progress(task, &step.script, index, poll, &step.log),
             )
             .await;
+            // Only use idle time between probes. No in-flight guest call
+            // is dropped and a slow controller cannot consume the last probe.
+            if active.stopped() {
+                return Err(worker::CANCELLED);
+            }
+            check_between_probes(next, || active.checkpoint(task, false)).await?;
         }
         tokio::time::sleep_until(next).await;
     }
+}
+
+async fn check_between_probes<F: Future<Output = Result<(), &'static str>>>(
+    next: Instant,
+    check: impl Fn() -> F,
+) -> Result<(), &'static str> {
+    while Instant::now() < next {
+        match tokio::time::timeout_at(next, check()).await {
+            Ok(result) => result?,
+            Err(_) => break,
+        }
+        tokio::time::sleep_until(next.min(Instant::now() + Duration::from_secs(2))).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,6 +301,28 @@ mod tests {
         assert_eq!(sent.as_deref(), Some(""));
         publish(&mut sent, false, "new", next, async { true }).await;
         assert_eq!(sent.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn checkpoints_never_delay_the_final_probe() {
+        let until = Instant::now() + Duration::from_millis(15);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            check_between_probes(until, std::future::pending),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        check_between_probes(until, || async { panic!("late check") })
+            .await
+            .unwrap();
+        assert_eq!(
+            check_between_probes(Instant::now() + PROBE_MARGIN, || async {
+                Err(worker::CANCELLED)
+            })
+            .await,
+            Err(worker::CANCELLED)
+        );
     }
 
     fn sample() -> Step {

@@ -232,6 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             controller,
             project::Project::configured(&principal)?,
             shutdown,
+            me["cooperative_cancel"] == true,
         )
         .await;
     }

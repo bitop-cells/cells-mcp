@@ -121,3 +121,19 @@ fn concurrent_claim_is_unique_and_receipt_is_bound_to_the_plan() {
     project.manifest.runner = "other".into();
     assert!(project.recover(id, &dir).is_err());
 }
+
+#[test]
+fn a_stop_during_collection_preserves_prior_failures() {
+    let step = Step {
+        script: "check.sh".into(),
+        exit_code: Some(1),
+        log: String::new(),
+    };
+    let missing = ArtifactIssue {
+        name: "log.txt".into(),
+        reason: "missing".into(),
+    };
+    assert!(!can_cancel(&[step], &[]));
+    assert!(!can_cancel(&[], &[missing]));
+    assert!(can_cancel(&[], &[]));
+}

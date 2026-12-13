@@ -28,8 +28,12 @@ pub(super) async fn upload(
     archive: &[u8],
     sha: &str,
     budget: Option<Budget>,
+    control: Option<(&super::worker::Active, &str)>,
 ) -> Result<(), String> {
     for (index, bytes) in archive.chunks(BLOCK).enumerate() {
+        if let Some((active, id)) = control {
+            active.checkpoint(id, index == 0).await?;
+        }
         Budget::ensure_time(budget)?;
         let offset = index * BLOCK;
         let body = json!({"name":"source.tar.gz","offset":offset,"size":archive.len(),"sha256":sha,"data":STANDARD.encode(bytes)});
@@ -77,9 +81,13 @@ pub(super) async fn download(
     keys: &[String],
     name: &str,
     budget: Option<Budget>,
+    control: Option<(&super::worker::Active, &str)>,
 ) -> Result<Vec<u8>, String> {
     let mut data = Download::default();
     for key in keys {
+        if let Some((active, id)) = control {
+            active.checkpoint(id, data.expected.is_none()).await?;
+        }
         Budget::ensure_time(budget)?;
         let r = guest
             .operation(key, "get", json!({"name":name,"offset":data.data.len()}))

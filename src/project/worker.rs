@@ -26,12 +26,56 @@ struct Pending {
     claim_id: String,
 }
 
+pub(super) const CANCELLED: &str = "Stopped at a verified cancellation checkpoint";
+
 pub(super) struct Active {
+    cooperative: bool,
+    next_check: std::sync::Mutex<tokio::time::Instant>,
+    stopped: std::sync::atomic::AtomicBool,
     pub(super) claim_id: String,
     controller: Arc<Remote>,
 }
 
 impl Active {
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    // Bound checks across fast transfer chunks. Only a positive, authenticated
+    // reply can stop the script. A lost read is not evidence of cancellation.
+    pub(super) async fn checkpoint(&self, id: &str, boundary: bool) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering;
+        if !self.cooperative {
+            return Ok(());
+        }
+        if self.stopped() {
+            return Err(CANCELLED);
+        }
+        {
+            let now = tokio::time::Instant::now();
+            let mut next = self.next_check.lock().expect("checkpoint clock");
+            if !boundary && now < *next {
+                return Ok(());
+            }
+            *next = now + Duration::from_secs(2);
+        }
+        let req = post(
+            &format!("/v1/tasks/{id}/checkpoint"),
+            &json!({"claim_id":self.claim_id}),
+            None,
+        );
+        if self
+            .controller
+            .send(req, 2)
+            .await
+            .is_ok_and(|v| v["cancel_requested"] == true)
+        {
+            self.stopped.store(true, Ordering::Release);
+            return Err(CANCELLED);
+        }
+        Ok(())
+    }
+
     pub(super) async fn journal(&self, id: &str, keys: &Keys) -> Result<(), String> {
         let body = json!({"claim_id":self.claim_id,"run":keys.run,"delete":keys.delete});
         let req = post(&format!("/v1/tasks/{id}/journal"), &body, None);
@@ -57,18 +101,19 @@ impl Active {
         let body = json!({"claim_id":self.claim_id,"step":step,"sample":{"index":index,"probe":probe,"log":log}});
         let req = post(&format!("/v1/tasks/{id}/progress"), &body, None);
         // Best effort only. A lost progress event cannot repeat a step.
-        if !self
-            .controller
-            .send(req, 2)
-            .await
-            .is_ok_and(|r| r["ok"] == true)
+        if let Ok(reply) = self.controller.send(req, 2).await
+            && reply["ok"] == true
         {
-            if probe == 0 {
-                eprintln!("Progress not confirmed for task {id}");
+            if self.cooperative && reply["cancel_requested"] == true {
+                self.stopped
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
-            return false;
+            return true;
         }
-        true
+        if probe == 0 {
+            eprintln!("Progress not confirmed for task {id}");
+        }
+        false
     }
 }
 
@@ -249,6 +294,7 @@ pub(crate) async fn run(
     remote: Remote,
     mut project: Project,
     mut shutdown: Shutdown,
+    cooperative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     project.step_limit = steps::configured(env::var_os("CELLS_TASK_STEP_SECONDS"))?;
     let state = service::state_dir();
@@ -262,7 +308,10 @@ pub(crate) async fn run(
     if let Some(pending) = Pending::restore(&project)? {
         pending.finish(&project, &controller).await?;
     }
-    let body = json!({"plan_sha256":project.digest()});
+    let mut body = json!({"plan_sha256":project.digest()});
+    if cooperative {
+        body["cooperative"] = json!(true);
+    }
     let mut interval = 0;
     loop {
         // Never cancel a claim request or an active job. Drain it through
@@ -319,6 +368,9 @@ pub(crate) async fn run(
                     health.set(true);
                 }
                 let active = Active {
+                    cooperative,
+                    next_check: std::sync::Mutex::new(tokio::time::Instant::now()),
+                    stopped: std::sync::atomic::AtomicBool::new(false),
                     claim_id: claim.claim_id,
                     controller: controller.clone(),
                 };
@@ -333,7 +385,10 @@ pub(crate) async fn run(
                     .await
                     .is_err()
                 {
-                    eprintln!("Task {} needs reconciliation", pending.task_id);
+                    eprintln!(
+                        "Task {} did not complete normally. Check its final controller state and cleanup.",
+                        pending.task_id
+                    );
                 }
                 pending.finish(&project, &controller).await?;
             }
