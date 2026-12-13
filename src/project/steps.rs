@@ -21,6 +21,26 @@ impl Budget {
         }
     }
 
+    pub(super) fn recovery_deadline(budget: Option<Self>) -> Instant {
+        let limit = Instant::now() + Duration::from_secs(10);
+        budget.map_or(limit, |b| limit.min(b.stop))
+    }
+
+    pub(super) async fn checkpoint(
+        budget: Option<Self>,
+        check: impl Future<Output = Result<(), &'static str>>,
+    ) -> Result<(), String> {
+        Self::ensure_time(budget)?;
+        if let Some(b) = budget {
+            tokio::time::timeout_at(b.stop, check)
+                .await
+                .map_err(|_| "Lease budget exhausted before cleanup")??;
+        } else {
+            check.await?;
+        }
+        Self::ensure_time(budget)
+    }
+
     pub(super) fn ensure_time(budget: Option<Self>) -> Result<(), String> {
         if budget.is_some_and(|b| Instant::now() >= b.stop) {
             return Err("Lease budget exhausted before cleanup".into());

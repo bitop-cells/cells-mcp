@@ -344,7 +344,8 @@ impl Project {
         .await
         .map_err(|_| "Source upload unconfirmed")?;
         if let Some(active) = claim {
-            active.checkpoint(&report.task_id, true).await?;
+            steps::Budget::checkpoint(plan.budget, active.checkpoint(&report.task_id, true))
+                .await?;
         }
         steps::Budget::ensure_time(plan.budget)?;
         let unpack = guest

@@ -187,6 +187,18 @@ Compare the recorded request IDs with the private operation ledger, then
 verify the exact Cell, generation and quota with the operator before retry.
 Each chunk has a unique key. The ledger rejects duplicate keys and cannot
 replay lost response bodies. Keep local receipts until reconciliation.
+
+After a transport error or 5xx, the running executor can recover a
+confirmed upload through one read-only `put-receipt` lookup with the
+original key and body. A missing receipt ends the upload. The executor
+never repeats a write. For a lost artifact reply it reads that offset
+once more with a fresh key, the first 32 lowercase hex characters of
+SHA-256 over `cells/get-retry/v1/KEY` using the original journaled key.
+It verifies length and the whole-file digest before publication.
+Recovery reads have a ten-second limit, shortened by the remaining
+extended lease budget. A denial or malformed reply ends that transfer.
+This recovery handles lost HTTPS replies during a run. A worker crash
+or lost guest acknowledgement still requires reconciliation.
 No object storage or browser access is enabled.
 
 ## Controller-managed tasks
@@ -250,7 +262,7 @@ a submitter. The local project tool retains the 10-second limit.
 The extended worker starts each reviewed script once with its standard
 streams detached from the serial console. The guest publishes the exit
 status by renaming a completed file. Short probes read that status and
-the last 1024 bytes of the log. Only a read-only status probe can retry
+the last 1024 bytes of the log. A read-only status probe can retry
 once after a transient server or transport error, with a fresh key.
 A launch is never retried.
 The controller records each probe as a separate exec operation. For probe
