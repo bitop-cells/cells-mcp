@@ -1,0 +1,186 @@
+//! Local stdio only. The trusted launcher selects one service runner.
+//! No URL, host, credential, shell input or lifecycle action is a tool parameter.
+use cells_core::{
+    api_client::{NAME, Remote},
+    compute::label,
+    preview::{Assessment, Preview},
+};
+use http_body_util::Full;
+use hyper::{Request, body::Bytes};
+use rmcp::{
+    Json, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{ServerCapabilities, ServerConfig},
+    tool, tool_handler, tool_router,
+    transport::{async_rw::AsyncRwTransport, stdio_pipes},
+};
+use serde_json::Value;
+use std::{env, path::PathBuf, time::Duration};
+use tokio::{sync::Semaphore, time::timeout};
+
+struct Cells {
+    tool_router: ToolRouter<Self>,
+    controller: Remote,
+    preview_slot: Semaphore,
+}
+
+fn expected_runner(account: &Value, principal: &str) -> bool {
+    label(principal)
+        && principal != "operator"
+        && account["principal"] == principal
+        && account["kind"] == "service"
+        && account["role"] == "runner"
+        && matches!(account["max_cells"].as_u64(), Some(1..=8))
+}
+
+fn request(spec: &Preview) -> Result<Request<Full<Bytes>>, String> {
+    spec.launch().map_err(str::to_owned)?;
+    Request::post("/v1/placements/preview")
+        .header("host", NAME)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(spec).map_err(|_| "Invalid preview")?,
+        )))
+        .map_err(|_| "Invalid request".into())
+}
+
+#[tool_router]
+impl Cells {
+    #[tool(
+        description = "Check whether a private, network-disabled microVM fits this runner's policy, quota and observed capacity. Advisory only. No names are checked, resources reserved or Cells started. Unknown means inventory is incomplete.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn preview_cell(
+        &self,
+        Parameters(spec): Parameters<Preview>,
+    ) -> Result<Json<Assessment>, String> {
+        let req = request(&spec)?;
+        let _permit = timeout(Duration::from_secs(2), self.preview_slot.acquire())
+            .await
+            .map_err(|_| "A preview is already running")?
+            .map_err(|_| "Preview closed")?;
+        let value = self.controller.send(req, 15).await.map_err(|status| {
+            match status.as_u16() {
+                400 | 422 => "The controller rejected this preview input.",
+                401 | 403 => {
+                    "Runner access denied. Check the configured identity and controller version."
+                }
+                503 => "The preview service or quota ledger is busy. Try again later.",
+                504 => "Timed out waiting for the controller.",
+                _ => "Placement preview unavailable. Check the private API connection.",
+            }
+        })?;
+        serde_json::from_value(value)
+            .map(Json)
+            .map_err(|_| "Invalid controller assessment".into())
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Cells {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "Check placement for one service runner. A fit is temporary and grants no authority.",
+        )
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = PathBuf::from(env::var_os("CELLS_RUNNER_DIR").ok_or("set CELLS_RUNNER_DIR")?);
+    if !dir.is_absolute() {
+        return Err("use an absolute runner directory".into());
+    }
+    let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    let controller = Remote::load(dir)?;
+    let me = controller
+        .send(
+            Request::get("/v1/me")
+                .header("host", NAME)
+                .body(Full::new(Bytes::new()))?,
+            15,
+        )
+        .await
+        .map_err(|_| "Cannot verify runner identity")?;
+    if !expected_runner(&me, &principal) {
+        return Err("Expected a named service runner".into());
+    }
+    let server = Cells {
+        controller,
+        tool_router: Cells::tool_router(),
+        preview_slot: Semaphore::new(1),
+    };
+    let (rx, tx) = stdio_pipes();
+    let transport = AsyncRwTransport::new(rx, tx).with_max_line_length(65536);
+    server.serve(transport).await?.waiting().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    #[test]
+    fn role_substitution_is_rejected() {
+        let mut me = json!({"principal":"builder","role":"runner","kind":"service","max_cells":1});
+        assert!(expected_runner(&me, "builder"));
+        assert!(!expected_runner(&me, "someone"));
+        for (field, v) in [
+            ("kind", json!("user")),
+            ("role", json!("operator")),
+            ("role", json!("manager")),
+            ("role", json!("viewer")),
+            ("max_cells", json!(0)),
+            ("max_cells", json!(9)),
+        ] {
+            let old = me[field].take();
+            me[field] = v;
+            assert!(!expected_runner(&me, "builder"));
+            me[field] = old;
+        }
+    }
+    #[tokio::test]
+    async fn fixed_endpoint_no_extra_fields() {
+        let mut args = json!({"class":"nano","image":"ubuntu","ttl":300});
+        let req = request(&serde_json::from_value(args.clone()).unwrap()).unwrap();
+        assert_eq!(req.method(), "POST");
+        assert_eq!(req.uri(), "/v1/placements/preview");
+        assert_eq!(req.headers().len(), 2);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&req.into_body().collect().await.unwrap().to_bytes())
+                .unwrap(),
+            args
+        );
+        for key in [
+            "host",
+            "principal",
+            "url",
+            "command",
+            "name",
+            "network",
+            "trust",
+            "inventory",
+        ] {
+            args[key] = json!("extra");
+            assert!(serde_json::from_value::<Preview>(args.clone()).is_err());
+            args.as_object_mut().unwrap().remove(key);
+        }
+    }
+    #[test]
+    fn advertises_only_a_read_only_tool() {
+        let tools = Cells::tool_router().list_all();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "preview_cell");
+        assert_eq!(
+            tools[0].annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+        assert!(tools[0].output_schema.is_some());
+    }
+}
