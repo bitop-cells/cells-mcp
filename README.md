@@ -416,6 +416,15 @@ project. Run it only in an empty disposable project directory with a
 disposable parent. The script needs no package installation or credentials.
 Check the exact report and verified cleanup independently after submission.
 
+For an isolated two-step test, include [observe-offline.sh](observe-offline.sh)
+as the first step and `verify-offline.sh` as the second. The first creates
+a marker to catch duplicate starts and prints progress around a 12-second
+pause. Use an extended worker and allow time for setup and cleanup.
+A stop during observation should leave no `checks.txt` or second step.
+The second script runs unchanged on normal completion. This is a separate
+plan requiring its own review and grant. Existing one-step grants do not
+authorize it.
+
 ### Verify a macOS arm64 client
 
 Use a trusted checkout of this repository and the operator's separately
