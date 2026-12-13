@@ -235,10 +235,41 @@ time, with two seconds between calls. On server and transport errors it
 backs off to at most 30 seconds. It verifies the plan, reserves all
 operation IDs locally, and registers the exact run and delete keys on the
 controller **before launch**. An unconfirmed journal response prevents
-launch. Step progress is best effort. Each script still has a 10-second
-limit, independent of the Cell lease. Keep large binary artifacts local to
+launch. Step progress is best effort. Keep large binary artifacts local to
 the executor. Only bounded log tails, artifact metadata and small text
 results travel in the report. Never include secrets in guest output.
+
+### Longer steps on a dedicated worker
+
+The default is a single 10-second guest command per step. A trusted
+operator can set `CELLS_TASK_STEP_SECONDS` to 11–3600 on `task-worker`.
+The setting applies to controller-managed tasks with a lease of at least 45 seconds.
+Shorter leases retain the single-command path. It cannot be set by
+a submitter. The local project tool retains the 10-second limit.
+
+The extended worker starts each reviewed script once with its standard
+streams detached from the serial console. The guest publishes the exit
+status by renaming a completed file. Short probes read that status and
+the last 1024 bytes of the log. Only a read-only status probe can retry
+once after a transient server or transport error, with a fresh key.
+A launch is never retried.
+The controller records each probe as a separate exec operation. For probe
+number N starting at 1, its request ID is the first 32 lowercase hex
+characters of SHA-256 over the ASCII string
+`cells/step-probe/v1/START/N`. START is the matching step key in
+`intent.json`. N is written in decimal without leading zeroes.
+
+The worker needs to observe completion before the step deadline and at
+least 30 seconds before the estimated end of the lease. Lease time
+includes setup, other steps and transfers. Use a lease that leaves time
+for downloads and cleanup. The deadline bounds observation. The worker
+drains the outstanding API request before requesting deletion of the entire Cell on timeout, and the host still
+enforces the lease if the worker disappears. Missing or malformed
+completion leaves an unconfirmed result with the last observed tail.
+The worker skips subsequent scripts and artifact reads in this case.
+Check verified cleanup separately. A confirmed nonzero exit still permits
+collecting declared diagnostics. Avoid scripts that intentionally detach
+other processes or change the executor's files outside the project.
 
 ### Configure the agent's stdio server
 

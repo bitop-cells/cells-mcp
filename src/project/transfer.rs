@@ -1,4 +1,5 @@
 //! The worker already checks the final upload digest. Verify export bytes here too.
+use super::steps::Budget;
 use crate::job::{Guest, key};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -26,8 +27,10 @@ pub(super) async fn upload(
     keys: &[String],
     archive: &[u8],
     sha: &str,
+    budget: Option<Budget>,
 ) -> Result<(), String> {
     for (index, bytes) in archive.chunks(BLOCK).enumerate() {
+        Budget::ensure_time(budget)?;
         let offset = index * BLOCK;
         let body = json!({"name":"source.tar.gz","offset":offset,"size":archive.len(),"sha256":sha,"data":STANDARD.encode(bytes)});
         let r = guest.operation(&keys[index], "put", body).await?;
@@ -73,9 +76,11 @@ pub(super) async fn download(
     guest: &Guest<'_>,
     keys: &[String],
     name: &str,
+    budget: Option<Budget>,
 ) -> Result<Vec<u8>, String> {
     let mut data = Download::default();
     for key in keys {
+        Budget::ensure_time(budget)?;
         let r = guest
             .operation(key, "get", json!({"name":name,"offset":data.data.len()}))
             .await?;

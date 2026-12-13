@@ -60,30 +60,52 @@ pub(super) fn reserve(dir: &Path, mut journal: Value) -> io::Result<Keys> {
     Ok(keys)
 }
 
+#[derive(Debug)]
+pub(super) enum OperationError {
+    Unavailable,
+    Rejected(&'static str),
+}
+
+impl From<OperationError> for String {
+    fn from(error: OperationError) -> String {
+        match error {
+            OperationError::Unavailable => {
+                "Controller unavailable. Reconcile the recorded request key before retrying"
+            }
+            OperationError::Rejected(reason) => reason,
+        }
+        .into()
+    }
+}
+
 async fn mutate(
     remote: &Remote,
     builder: hyper::http::request::Builder,
     key: &str,
     body: Value,
-) -> Result<Value, &'static str> {
+) -> Result<Value, OperationError> {
     let req = builder
         .header("host", NAME)
         .header("idempotency-key", key)
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
-        .map_err(|_| "Invalid request")?;
-    let reply = remote
-        .send(req, 120)
-        .await
-        .map_err(|status| match status.as_u16() {
+        .map_err(|_| OperationError::Rejected("Invalid request"))?;
+    let reply = remote.send(req, 120).await.map_err(|status| {
+        if status.is_server_error() {
+            return OperationError::Unavailable;
+        }
+        OperationError::Rejected(match status.as_u16() {
             400 | 422 => "Controller rejected request input",
             401 | 403 => "Controller denied access",
             429 => "Allocation quota reached",
             _ => "Outcome unconfirmed. Reconcile the recorded request key before retrying",
-        })?;
+        })
+    })?;
     (reply["request_id"] == key && reply.get("error").is_none())
         .then_some(reply)
-        .ok_or("Unconfirmed request ID. Reconcile before retrying")
+        .ok_or(OperationError::Rejected(
+            "Unconfirmed request ID. Reconcile before retrying",
+        ))
 }
 
 fn target<'a>(reply: &'a Value, name: &str) -> Option<(&'a str, u64)> {
@@ -109,9 +131,15 @@ impl Guest<'_> {
     pub async fn exec(&self, key: &str, command: &str) -> Result<Value, String> {
         self.operation(key, "exec", json!({"command":command}))
             .await
+            .map_err(String::from)
     }
 
-    pub async fn operation(&self, key: &str, verb: &str, mut body: Value) -> Result<Value, String> {
+    pub async fn operation(
+        &self,
+        key: &str,
+        verb: &str,
+        mut body: Value,
+    ) -> Result<Value, OperationError> {
         body["generation"] = json!(self.generation);
         let reply = mutate(
             self.remote,
@@ -122,7 +150,7 @@ impl Guest<'_> {
         .await?;
         (reply["id"] == self.id)
             .then_some(reply)
-            .ok_or_else(|| "Guest command unconfirmed".into())
+            .ok_or(OperationError::Rejected("Guest command unconfirmed"))
     }
 }
 

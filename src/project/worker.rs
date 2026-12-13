@@ -239,6 +239,7 @@ pub(crate) async fn run(
     mut project: Project,
     mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    project.step_limit = steps::configured(env::var_os("CELLS_TASK_STEP_SECONDS"))?;
     let state = service::state_dir();
     if let Some(dir) = &state {
         service::prepare(dir, &project.dir)?;

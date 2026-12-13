@@ -1,5 +1,6 @@
 //! A launcher supplies one reviewed project. The tool cannot name host paths,
 //! choose a different revision or add steps. Each task ID is consumed once.
+mod steps;
 pub(crate) mod tasks;
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,7 @@ pub(super) struct Project {
     manifest: Manifest,
     source: Arc<Vec<u8>>,
     slot: Arc<Semaphore>,
+    step_limit: Option<Duration>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -193,6 +195,7 @@ struct Plan {
     upload: Vec<String>,
     steps: Vec<String>,
     downloads: Vec<Vec<String>>,
+    budget: Option<steps::Budget>,
 }
 
 impl Project {
@@ -226,6 +229,7 @@ impl Project {
             dir,
             source: Arc::new(source),
             slot: Arc::new(Semaphore::new(1)),
+            step_limit: None,
         })
     }
 
@@ -242,6 +246,9 @@ impl Project {
 
     fn plan(&self, input: &Run, dir: PathBuf, claim_id: Option<&str>) -> io::Result<Plan> {
         private(&self.dir)?;
+        // The short path remains available for small leases that cannot
+        // accommodate a separate observation and teardown window.
+        let extended = self.step_limit.filter(|_| input.resources.ttl >= 45);
         let upload = transfer::keys(self.source.len())?;
         let steps = self
             .manifest
@@ -265,6 +272,7 @@ impl Project {
         let keys = job::reserve(
             &dir,
             json!({"task_id":input.task_id,"claim_id":claim_id,"project":self.manifest,
+            "step_seconds": extended.map(|s| s.as_secs()),
             "resources":input.resources,"upload":upload,"steps":steps,"downloads":downloads}),
         )?;
         Ok(Plan {
@@ -273,6 +281,7 @@ impl Project {
             upload,
             steps,
             downloads,
+            budget: extended.map(|limit| steps::Budget::new(input.resources.ttl, limit)),
         })
     }
 
@@ -293,9 +302,10 @@ impl Project {
         claim: Option<&worker::Active>,
     ) -> Result<(), String> {
         let m = &self.manifest;
-        transfer::upload(guest, &plan.upload, &self.source, &m.sha256)
+        transfer::upload(guest, &plan.upload, &self.source, &m.sha256, plan.budget)
             .await
             .map_err(|_| "Source upload unconfirmed")?;
+        steps::Budget::ensure_time(plan.budget)?;
         let unpack = guest
             .exec(
                 &plan.keys.exec,
@@ -306,33 +316,16 @@ impl Project {
         if unpack["exit_code"] != 0 {
             return Err("Project extraction failed".into());
         }
-        for (script, key) in m.steps.iter().zip(&plan.steps) {
+        for (index, (script, key)) in m.steps.iter().zip(&plan.steps).enumerate() {
             if let Some(active) = claim {
                 active.progress(&report.task_id, script).await;
             }
-            // Keep verbose tools off the runtime's 64 KiB serial channel.
-            let cmd = format!(
-                "cd project || exit 1; sh -e ./{script} > ../.step-log 2>&1; rc=$?; tail -c 1024 ../.step-log; exit \"$rc\""
-            );
-            let result = guest.exec(key, &cmd).await.ok();
-            let code = result
-                .as_ref()
-                .and_then(|v| v["exit_code"].as_u64())
-                .and_then(|v| u8::try_from(v).ok());
-            let output = result.as_ref().and_then(|v| v["output"].as_str());
-            report.steps.push(Step {
-                script: script.clone(),
-                exit_code: code,
-                log: output
-                    .unwrap_or_default()
-                    .replace('\0', "�")
-                    .chars()
-                    .take(1024)
-                    .collect(),
-            });
-            if code.is_none() || output.is_none() {
-                report.failure = Some("Unconfirmed script result".into());
-                break;
+            let (step, error) = steps::run(guest, index, script, key, plan.budget).await;
+            let code = step.exit_code;
+            report.steps.push(step);
+            if let Some(reason) = error {
+                // A script may still be writing. Skip reads and go straight to cleanup.
+                return Err(reason.into());
             }
             if code != Some(0) {
                 break;
@@ -340,7 +333,7 @@ impl Project {
         }
         // A failing test may have a useful report. Collect declared files only.
         for (name, keys) in m.artifacts.iter().zip(&plan.downloads) {
-            let data = match transfer::download(guest, keys, name).await {
+            let data = match transfer::download(guest, keys, name, plan.budget).await {
                 Ok(bytes) => bytes,
                 Err(reason) => {
                     report.missing.push(ArtifactIssue {
