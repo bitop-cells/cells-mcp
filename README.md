@@ -305,3 +305,40 @@ changing the plan or retiring the journal. Restore any damaged files
 from trusted storage. Never resubmit an uncertain job. A crash between
 controller claim and local persistence may leave the task running until
 its controller deadline.
+
+### Supervised executor
+
+For a long-running service mount the reviewed project read-only at
+`CELLS_PROJECT_DIR`. Set `CELLS_TASK_STATE_DIR` to a distinct, short,
+absolute path on a persistent volume. Its parent must be writable by the
+worker. The worker creates the last directory with mode 0700, requires an
+exclusive lock and keeps the claim, receipts and artifacts there. Preserve
+this volume across releases. Never point two runners at the same directory
+or mount submitter, manager or operator keys. An unset state path keeps
+the original single-directory behavior.
+
+Use `cells-mcp task-ready` as a local readiness check with the same state
+path. It contacts only the Unix socket and reads no credential. The worker
+must have completed a successful claim poll. A failed poll clears readiness.
+Idle polling slows from two to ten seconds. Before each new claim,
+a read-only volume, a failed volume check, less than 64 MiB of available
+space or fewer than 32 free inodes pause claims for a minute. This leaves
+space for four 8 MiB files and receipts on a dedicated volume. Alert on
+sustained unavailability. Reconcile and archive completed data before
+reclaiming space. Never delete active or uncertain receipts.
+A denied grant parks the supervised worker for five minutes between checks.
+An expired grant cannot authorize new work. Investigate persistent denial
+or a blocked journal rather than deleting receipts. Readiness alone does
+not establish progress on an active task. Monitor task deadlines and free
+disk space separately. SIGTERM and SIGINT finish a claim already in flight
+before exiting. Allow time for the full lease and cleanup. A forced shutdown
+uses the receipt recovery procedure above.
+
+Install cryptography 50.0.1 for the release tests and full check.
+Build the Linux amd64 workspace binary from locked sources. Stage only
+`cells-mcp` in the context for [the executor image](deploy/executor.Dockerfile).
+[The release helper](deploy/executor_release.py) binds the immutable image
+digest, binary hash and both source revisions to Ed25519 and ML-DSA-65
+signatures. Verify against separately pinned public keys using the binary
+extracted from the image. Project data, credentials and journals stay out
+of the image.

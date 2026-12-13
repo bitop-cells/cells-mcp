@@ -9,6 +9,7 @@ cargo fmt --check
 python3 -B -m unittest discover -s tests
 cargo test --locked --quiet
 [[ ${1:-full} == full ]] || exit 0
+python3 -B deploy/test_executor_release.py
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --quiet --all-features

@@ -3,7 +3,8 @@ use super::*;
 pub(super) struct Fixture(PathBuf);
 impl Fixture {
     pub(super) fn new() -> Self {
-        let dir = env::temp_dir().join(format!("cells-{}", job::key().unwrap()));
+        // Darwin's per-user TMPDIR can exceed the Unix socket path limit.
+        let dir = Path::new("/tmp").join(format!("cells-{}", job::key().unwrap()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         job::persist(&dir, "source.tar.gz", b"source").unwrap();
         job::persist(

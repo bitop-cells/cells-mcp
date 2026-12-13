@@ -156,6 +156,8 @@ enum Mode {
     #[cfg(feature = "workspace")]
     Worker,
     #[cfg(feature = "workspace")]
+    Ready,
+    #[cfg(feature = "workspace")]
     Submit,
 }
 
@@ -167,9 +169,11 @@ fn mode(args: &[String], selected: Option<&str>) -> Result<Mode, &'static str> {
         #[cfg(feature = "workspace")]
         ([cmd], None) if cmd == "task-worker" => Ok(Mode::Worker),
         #[cfg(feature = "workspace")]
+        ([cmd], None) if cmd == "task-ready" => Ok(Mode::Ready),
+        #[cfg(feature = "workspace")]
         ([cmd], None) if cmd == "task-plan" => Ok(Mode::Plan),
         _ => Err(
-            "Invalid launch mode. Use a workspace build for task-plan, task-worker or CELLS_TASK_MODE=submit separately.",
+            "Invalid launch mode. Use a workspace build for task-plan, task-worker, task-ready or CELLS_TASK_MODE=submit separately.",
         ),
     }
 }
@@ -181,6 +185,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.into_string().map_err(|_| "invalid task mode"))
         .transpose()?;
     let launch = mode(&args, selected.as_deref())?;
+    #[cfg(feature = "workspace")]
+    if launch == Mode::Ready {
+        project::worker::ready().await?;
+        return Ok(());
+    }
+    // PID 1 must install handlers before loading credentials or waiting on /me.
+    #[cfg(feature = "workspace")]
+    let shutdown = (launch == Mode::Worker)
+        .then(project::worker::Shutdown::install)
+        .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
     #[cfg(feature = "workspace")]
     if launch == Mode::Plan {
@@ -210,11 +224,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Expected a named service runner".into());
     }
     #[cfg(feature = "workspace")]
-    if launch == Mode::Worker {
+    if let Some(shutdown) = shutdown {
         if me["task_worker"] != true || me["file_transfer"] != "chunks-v1" {
             return Err("Authenticated runner does not support task execution".into());
         }
-        return project::worker::run(controller, project::Project::configured(&principal)?).await;
+        return project::worker::run(
+            controller,
+            project::Project::configured(&principal)?,
+            shutdown,
+        )
+        .await;
     }
     debug_assert_eq!(launch, Mode::Local);
     let tools = Tools::from_env();
@@ -261,7 +280,7 @@ mod tests {
     #[test]
     fn task_modes_are_explicit_and_exclusive() {
         assert_eq!(mode(&[], None), Ok(Mode::Local));
-        for name in ["task-plan", "task-worker"] {
+        for name in ["task-plan", "task-worker", "task-ready"] {
             let args = [name.to_owned()];
             assert_eq!(mode(&args, None).is_ok(), cfg!(feature = "workspace"));
             assert!(mode(&args, Some("submit")).is_err());

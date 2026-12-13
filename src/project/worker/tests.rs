@@ -227,3 +227,19 @@ async fn ambiguous_delivery_only_retries_the_identical_result_across_restarts() 
         .unwrap();
     assert!(Pending::restore(&project).unwrap().is_none());
 }
+
+#[test]
+fn grant_denial_and_outage_never_turn_into_a_busy_loop() {
+    let denied = Err(StatusCode::FORBIDDEN);
+    let unavailable = Err(StatusCode::SERVICE_UNAVAILABLE);
+    let empty = Ok(json!({"task":null}));
+    assert_eq!(next_poll(0, &denied, false), None);
+    assert_eq!(next_poll(0, &denied, true), Some(300));
+    assert_eq!(next_poll(300, &unavailable, true), Some(30));
+    assert_eq!(next_poll(0, &unavailable, true), Some(2));
+    assert_eq!(next_poll(2, &unavailable, true), Some(4));
+    assert_eq!(next_poll(30, &empty, true), Some(10));
+    assert_eq!(next_poll(10, &Ok(json!({"task":{}})), true), Some(2));
+    assert_eq!(next_poll(10, &empty, false), Some(2));
+    assert_eq!(next_poll(10, &Err(StatusCode::BAD_REQUEST), true), None);
+}

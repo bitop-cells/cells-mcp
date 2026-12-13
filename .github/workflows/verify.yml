@@ -30,5 +30,10 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
           echo "RUSTUP_TOOLCHAIN=1.98.1" >> "$GITHUB_ENV"
+      - name: Install release verification dependency
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install cryptography==50.0.1
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: ./check
         working-directory: cells-mcp

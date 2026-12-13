@@ -4,6 +4,8 @@ use super::*;
 use hyper::StatusCode;
 use tasks::post;
 use tokio::time::sleep;
+mod service;
+pub(crate) use service::{Shutdown, ready};
 
 const PENDING: &str = ".task-worker.json";
 
@@ -204,37 +206,105 @@ fn acquire(project: &Project) -> io::Result<fs::File> {
     Ok(lock)
 }
 
+// Poll promptly after a job, then reduce idle TLS/ledger traffic. A denial
+// never authorizes work, regardless of the previous poll's outcome.
+fn next_poll(previous: u64, response: &Result<Value, StatusCode>, supervised: bool) -> Option<u64> {
+    match response {
+        Ok(v) if supervised && v.get("task") == Some(&Value::Null) => {
+            Some((previous * 2).clamp(2, 10))
+        }
+        Ok(_) => Some(2),
+        Err(s) if s.is_server_error() => Some((previous * 2).clamp(2, 30)),
+        Err(StatusCode::FORBIDDEN) if supervised => Some(300),
+        Err(_) => None,
+    }
+}
+
+fn record_claim(project: &Project, task: Value) -> io::Result<(Claim, Pending)> {
+    let claim: Claim = serde_json::from_value(task)?;
+    let pending = Pending {
+        task_id: claim.task_id.clone(),
+        claim_id: claim.claim_id.clone(),
+        plan_sha256: claim.plan_sha256.clone(),
+    };
+    if !pending.valid(project) {
+        return Err(io::Error::other("Invalid task claim or plan mismatch"));
+    }
+    job::persist(&project.dir, PENDING, &serde_json::to_vec(&pending)?)?;
+    Ok((claim, pending))
+}
+
 pub(crate) async fn run(
     remote: Remote,
-    project: Project,
+    mut project: Project,
+    mut shutdown: Shutdown,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let state = service::state_dir();
+    if let Some(dir) = &state {
+        service::prepare(dir, &project.dir)?;
+        project.dir = dir.clone();
+    }
     let _lock = acquire(&project)?;
+    let health = state.as_deref().map(service::Health::start).transpose()?;
     let controller = Arc::new(remote);
     if let Some(pending) = Pending::restore(&project)? {
         pending.finish(&project, &controller).await?;
     }
     let body = json!({"plan_sha256":project.digest()});
-    let mut interval = 2;
+    let mut interval = 0;
     loop {
+        // Never cancel a claim request or an active job. Drain it through
+        // delivery before observing shutdown, even if the signal arrived in flight.
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => return Ok(()),
+            _ = sleep(Duration::from_secs(interval)) => {}
+        }
+        if let Some(health) = &health
+            && !service::available(&project.dir)
+        {
+            health.set(false);
+            if interval != 60 {
+                eprintln!("Task storage unavailable or low on space. Claims paused.");
+            }
+            interval = 60;
+            continue;
+        }
         let response = controller
             .send(post("/v1/tasks/claim", &body, None), 15)
             .await;
-        if response.is_ok() {
-            interval = 2;
+        let previous = interval;
+        interval = next_poll(previous, &response, health.is_some())
+            .ok_or("Task worker claim denied. Verify the runner and project grant.")?;
+        if response.is_err()
+            && let Some(health) = &health
+        {
+            health.set(false);
         }
         match response {
-            Ok(v) if v.get("task") == Some(&Value::Null) => (),
-            Ok(mut v) => {
-                let claim: Claim = serde_json::from_value(v["task"].take())?;
-                let pending = Pending {
-                    task_id: claim.task_id.clone(),
-                    claim_id: claim.claim_id.clone(),
-                    plan_sha256: claim.plan_sha256.clone(),
-                };
-                if !pending.valid(&project) {
-                    return Err("Invalid task claim or plan mismatch".into());
+            Ok(v) if v.get("task") == Some(&Value::Null) => {
+                if let Some(health) = &health {
+                    health.set(true);
                 }
-                job::persist(&project.dir, PENDING, &serde_json::to_vec(&pending)?)?;
+            }
+            Ok(mut v) => {
+                let (claim, pending) = match record_claim(&project, v["task"].take()) {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        let Some(health) = &health else {
+                            return Err(e.into());
+                        };
+                        health.set(false);
+                        eprintln!(
+                            "Cannot validate or persist controller claim. No launch attempted. Reconcile before restarting."
+                        );
+                        shutdown.wait().await;
+                        return Ok(());
+                    }
+                };
+                if let Some(health) = &health {
+                    health.set(true);
+                }
                 let active = Active {
                     claim_id: claim.claim_id,
                     controller: controller.clone(),
@@ -254,19 +324,15 @@ pub(crate) async fn run(
                 }
                 pending.finish(&project, &controller).await?;
             }
-            Err(s) if s.is_server_error() => {
-                interval = (interval * 2).min(30);
-                eprintln!(
-                    "Task claim unavailable. No execution attempted. Retrying in {interval}s."
-                )
+            Err(StatusCode::FORBIDDEN) => {
+                if previous != interval {
+                    eprintln!("Task grant denied or expired. Executor parked.");
+                }
             }
-            Err(_) => {
-                return Err(
-                    "Task worker claim denied. Verify the runner and project grant.".into(),
-                );
-            }
+            Err(_) => eprintln!(
+                "Task claim unavailable. No execution attempted. Retrying in {interval}s."
+            ),
         }
-        sleep(Duration::from_secs(interval)).await;
     }
 }
 
