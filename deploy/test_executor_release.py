@@ -48,6 +48,16 @@ class ExecutorRelease(unittest.TestCase):
                     verify(public, dict(release, signatures=bad), expected)
             with self.assertRaises(ValueError):
                 verify(public, release, dict(expected, image=args[1][:-1] + "0"))
+            mac = (stage, None, args[2], args[3])
+            with self.assertRaises(ValueError):
+                describe(*mac)
+            binary.write_bytes(bytes.fromhex("cffaedfe0c000001") + b"desktop")
+            client = describe(*mac)
+            self.assertNotIn("image", client)
+            signed = sign(keys, client)
+            verify(public, signed, client)
+            with self.assertRaises(ValueError):
+                verify(public, signed, expected)
             binary.write_text("modified")
             with self.assertRaises(ValueError):
                 verify(public, release, describe(*args))

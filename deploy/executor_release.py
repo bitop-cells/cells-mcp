@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detached Cells executor provenance. No network access or registry operations."""
+"""Detached Cells executor and desktop client provenance. No network access or registry operations."""
 
 import argparse
 import base64
@@ -24,6 +24,8 @@ def canonical(value):
 
 
 def payload(manifest):
+    if manifest.get("platform") == "darwin/arm64":
+        return b"bitop-cells/desktop/v1\0" + canonical(manifest)
     return b"bitop-cells/executor/v1\0" + canonical(manifest)
 
 
@@ -33,7 +35,7 @@ def digest(path):
 
 
 def describe(stage, image, mcp, core):
-    if not re.fullmatch(
+    if image is not None and not re.fullmatch(
         r"ghcr\.io/ncecere/bitop-cells-executor@sha256:[0-9a-f]{64}", image
     ):
         raise ValueError("expected a pinned executor image")
@@ -43,10 +45,14 @@ def describe(stage, image, mcp, core):
         raise ValueError("symlinks in release")
     binary = stage / "cells-mcp"
     if set(stage.iterdir()) != {binary} or not binary.is_file():
-        raise ValueError("supply only the executor binary")
+        raise ValueError("supply only the cells-mcp binary")
+    if image is None:
+        with binary.open("rb") as f:
+            if f.read(8) != bytes.fromhex("cffaedfe0c000001"):
+                raise ValueError("expected an arm64 Mach-O executable")
     return {
-        "image": image,
-        "platform": "linux/amd64",
+        **({"image": image} if image is not None else {}),
+        "platform": "linux/amd64" if image is not None else "darwin/arm64",
         "commits": {"mcp": mcp, "core": core},
         "sha256": {"cells-mcp": digest(binary)},
     }
@@ -90,7 +96,10 @@ def sign(keys, manifest):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("image", "mcp", "core"):
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--image")
+    target.add_argument("--mac-arm64", action="store_true")
+    for arg in ("mcp", "core"):
         parser.add_argument("--" + arg, required=True)
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--release", type=Path, required=True)
@@ -105,7 +114,7 @@ def main():
             f.write(canonical(data) + b"\n")
     else:
         verify(args.verify_with, json.loads(args.release.read_bytes()), expected)
-    print(args.image)
+    print(args.image or expected["sha256"]["cells-mcp"])
 
 
 if __name__ == "__main__":

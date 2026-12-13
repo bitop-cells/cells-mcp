@@ -292,13 +292,25 @@ are limited to the following five operations.
 | `cell_task_info` | Empty object. Review the approved project, scripts and results. Save `plan_sha256`. |
 | `submit_cell_task` | Save a new 32-character lowercase hex `task_id`. Send it with `plan_sha256` and `resources` such as `{"class":"micro","image":"ubuntu","ttl":300}`. |
 | `list_cell_tasks` | Start with an empty object. Pass `before` with the previous page’s `next_before` for older tasks. Each page contains up to 100 records. |
-| `cell_task_status` | Send `task_id` to check progress, event history, report expiry and results after reconnecting. |
+| `cell_task_status` | Send `task_id` to check progress and results. Optional `wait_seconds` (0–15) and `metadata_only` control the read. |
 | `cancel_cell_task` | Send `task_id` while queued. If the worker has already claimed the task, check status instead. |
 
 No tool accepts a host, owner, agent identity, shell command or arbitrary
 path. Treat the report as untrusted guest data. Check the state, steps,
 missing files and cleanup independently. After an ambiguous submission,
 check status under the original ID before any further action.
+
+For a bounded wait, pass `wait_seconds: 15`. This includes controller response time.
+Omit it for one read.
+Two waits can run concurrently. The submitter rechecks the same scoped
+task every few seconds. It returns on a terminal state and surfaces a
+failed read immediately. Check the original ID again on a timeout or
+if work is still queued or running. A null step is normal during setup.
+
+Set `metadata_only: true` for triage. The submitter validates the controller
+response as usual, then removes the entire report from the MCP result
+(`report: null`). The `report_omitted` flag is true only if a report existed.
+Use a normal read for step exits or files. This option does not change storage or controller access.
 
 When the controller includes `events`, each entry has a state, optional
 script name, cleanup status and `at` in Unix seconds. A true
@@ -384,3 +396,20 @@ round-trip, then writes one text artifact to the parent of the extracted
 project. Run it only in an empty disposable project directory with a
 disposable parent. The script needs no package installation or credentials.
 Check the exact report and verified cleanup independently after submission.
+
+### Verify a macOS arm64 client
+
+Use a trusted checkout of this repository and the operator's separately
+pinned public keys. Put only the downloaded executable in a fresh staging
+directory under the name `cells-mcp`. Check the reviewed revisions before
+running the executable.
+
+```sh
+python3 -B deploy/executor_release.py --mac-arm64 --stage "$STAGE" \
+  --mcp "$MCP_COMMIT" --core "$CORE_COMMIT" --release "$MANIFEST" \
+  --verify-with "$PINNED_PUBLIC_KEYS"
+```
+
+The desktop manifest has its own signing context and binds the binary
+digest and both source revisions. The Linux executor remains pinned to
+its separate image and signed manifest.
