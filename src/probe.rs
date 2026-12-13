@@ -65,7 +65,7 @@ impl Cells {
         if !(1..=1000).contains(&n) {
             return Err("Use n from 1 through 1000".into());
         }
-        let dir = self.probe_dir.clone().ok_or("Probe disabled")?;
+        let dir = self.tools.probe_dir.clone().ok_or("Probe disabled")?;
         let remote = self.controller.clone();
         // Keep cleanup running if the client cancels the individual tool call.
         tokio::spawn(async move {

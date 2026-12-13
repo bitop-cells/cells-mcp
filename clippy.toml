@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "Do not launch host programs from this crate" },
+    { path = "std::net::TcpListener::bind", reason = "This component must not accept inbound TCP connections" },
+    { path = "tokio::net::TcpListener::bind", reason = "This component must not accept inbound TCP connections" },
+]

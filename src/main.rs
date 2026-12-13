@@ -27,10 +27,8 @@ use tokio::{sync::Semaphore, time::timeout};
 struct Cells {
     tool_router: ToolRouter<Self>,
     controller: std::sync::Arc<Remote>,
-    #[cfg(feature = "probe")]
-    probe_dir: Option<PathBuf>,
-    #[cfg(feature = "workspace")]
-    workspace_dir: Option<PathBuf>,
+    #[cfg(any(feature = "probe", feature = "workspace"))]
+    tools: Tools,
     preview_slot: Semaphore,
 }
 
@@ -100,6 +98,44 @@ impl ServerHandler for Cells {
     }
 }
 
+// Discovery and dispatch share the same allowlist. Keep feature builds
+// read-only unless the launcher also supplies the matching directory.
+#[derive(Default)]
+struct Tools {
+    #[cfg(feature = "probe")]
+    probe_dir: Option<PathBuf>,
+    #[cfg(feature = "workspace")]
+    workspace_dir: Option<PathBuf>,
+}
+
+impl Tools {
+    fn from_env() -> Self {
+        Self {
+            #[cfg(feature = "probe")]
+            probe_dir: env::var_os("CELLS_PROBE_DIR").map(PathBuf::from),
+            #[cfg(feature = "workspace")]
+            workspace_dir: env::var_os("CELLS_WORKSPACE_DIR").map(PathBuf::from),
+        }
+    }
+
+    fn router(&self) -> ToolRouter<Cells> {
+        let tools = Cells::tool_router();
+        #[cfg(feature = "probe")]
+        let tools = if self.probe_dir.is_some() {
+            tools + Cells::probe_router()
+        } else {
+            tools
+        };
+        #[cfg(feature = "workspace")]
+        let tools = if self.workspace_dir.is_some() {
+            tools + Cells::workspace_router()
+        } else {
+            tools
+        };
+        tools
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(env::var_os("CELLS_RUNNER_DIR").ok_or("set CELLS_RUNNER_DIR")?);
@@ -120,29 +156,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !expected_runner(&me, &principal) {
         return Err("Expected a named service runner".into());
     }
-    let tool_router = Cells::tool_router();
-    #[cfg(feature = "probe")]
-    let probe_dir = env::var_os("CELLS_PROBE_DIR").map(PathBuf::from);
-    #[cfg(feature = "probe")]
-    let tool_router = if probe_dir.is_some() {
-        tool_router + Cells::probe_router()
-    } else {
-        tool_router
-    };
-    #[cfg(feature = "workspace")]
-    let workspace_dir = env::var_os("CELLS_WORKSPACE_DIR").map(PathBuf::from);
-    #[cfg(feature = "workspace")]
-    let tool_router = if workspace_dir.is_some() {
-        tool_router + Cells::workspace_router()
-    } else {
-        tool_router
-    };
+    let tools = Tools::from_env();
+    let tool_router = tools.router();
     let server = Cells {
-        #[cfg(feature = "workspace")]
-        workspace_dir,
         controller: controller.into(),
-        #[cfg(feature = "probe")]
-        probe_dir,
+        #[cfg(any(feature = "probe", feature = "workspace"))]
+        tools,
         tool_router,
         preview_slot: Semaphore::new(1),
     };
@@ -203,9 +222,27 @@ mod tests {
             args.as_object_mut().unwrap().remove(key);
         }
     }
+    #[cfg(all(feature = "workspace", feature = "probe"))]
+    #[test]
+    fn each_directory_arms_only_its_own_tool() {
+        for probe in [false, true] {
+            for workspace in [false, true] {
+                let cfg = Tools {
+                    probe_dir: probe.then(|| "/probe".into()),
+                    workspace_dir: workspace.then(|| "/workspace".into()),
+                };
+                let tools = cfg.router().list_all();
+                let has = |name: &str| tools.iter().any(|tool| tool.name == name);
+                assert!(has("preview_cell"));
+                assert_eq!(has("run_cell_probe"), probe);
+                assert_eq!(has("run_cell_workspace"), workspace);
+                assert_eq!(tools.len(), 1 + usize::from(probe) + usize::from(workspace));
+            }
+        }
+    }
     #[test]
     fn advertises_only_a_read_only_tool() {
-        let tools = Cells::tool_router().list_all();
+        let tools = Tools::default().router().list_all();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "preview_cell");
         assert_eq!(

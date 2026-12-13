@@ -129,7 +129,11 @@ impl Cells {
         if !valid(&source.main_sh) || !valid(&source.test_sh) {
             return Err("Provide both scripts, each 1–672 UTF-8 bytes without NULs.".into());
         }
-        let dir = self.workspace_dir.clone().ok_or("Workspace disabled")?;
+        let dir = self
+            .tools
+            .workspace_dir
+            .clone()
+            .ok_or("Workspace disabled")?;
         let remote = self.controller.clone();
         // A cancelled MCP request should not cancel deletion while the server remains up.
         tokio::spawn(async move { execute(&remote, dir, source).await })
