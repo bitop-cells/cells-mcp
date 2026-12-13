@@ -4,7 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+probe = ["dep:getrandom", "dep:schemars", "dep:serde"]
+
 [dependencies]
+getrandom = { version = "0.4", optional = true }
+schemars = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 cells-core = { path = "../cells-core", features = ["api-client", "schema"] }
 http-body-util = "0.1"
 hyper = "1"

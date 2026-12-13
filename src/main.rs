@@ -1,5 +1,7 @@
 //! Local stdio only. The trusted launcher selects one service runner.
 //! No URL, host, credential, shell input or lifecycle action is a tool parameter.
+#[cfg(feature = "probe")]
+mod probe;
 use cells_core::{
     api_client::{NAME, Remote},
     compute::label,
@@ -20,7 +22,9 @@ use tokio::{sync::Semaphore, time::timeout};
 
 struct Cells {
     tool_router: ToolRouter<Self>,
-    controller: Remote,
+    controller: std::sync::Arc<Remote>,
+    #[cfg(feature = "probe")]
+    probe_dir: Option<PathBuf>,
     preview_slot: Semaphore,
 }
 
@@ -110,9 +114,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !expected_runner(&me, &principal) {
         return Err("Expected a named service runner".into());
     }
+    let tool_router = Cells::tool_router();
+    #[cfg(feature = "probe")]
+    let probe_dir = env::var_os("CELLS_PROBE_DIR").map(PathBuf::from);
+    #[cfg(feature = "probe")]
+    let tool_router = if probe_dir.is_some() {
+        tool_router + Cells::probe_router()
+    } else {
+        tool_router
+    };
     let server = Cells {
-        controller,
-        tool_router: Cells::tool_router(),
+        controller: controller.into(),
+        #[cfg(feature = "probe")]
+        probe_dir,
+        tool_router,
         preview_slot: Semaphore::new(1),
     };
     let (rx, tx) = stdio_pipes();

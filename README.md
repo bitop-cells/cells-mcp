@@ -1,6 +1,6 @@
 # Cells MCP
 
-A local stdio server for the trusted pilot. It exposes one read-only tool,
+A local stdio server for the trusted pilot. By default it exposes one read-only tool,
 `preview_cell`. The controller evaluates the authenticated runner's quota,
 private sites, admission and capacity, including the VM's memory overhead.
 The tool never reserves a name, creates a Cell or sends a shell command.
@@ -44,3 +44,35 @@ for inputs and reason codes.
 The [isolated integration test](https://github.com/bitop-cells/cells-web/blob/main/README.md#isolated-management-integration-test)
 starts this binary with disposable credentials and exercises discovery, tool
 calls and policy failures against PostgreSQL without contacting a live fleet.
+
+## One-use live agent test
+
+The optional `probe` feature lets a trusted launcher offer a single real
+workload to an agent. It uses the same named service runner as preview.
+Build separately with `cargo build --locked --features probe --target-dir target/probe`
+and run `cargo test --locked --features probe`. The default build ignores
+`CELLS_PROBE_DIR`. The feature build also stays preview-only when it is unset.
+
+For an authorized live test, create a fresh private directory (mode 0700)
+outside the checkout. Set `CELLS_PROBE_DIR` to its absolute path in the
+launcher for `target/probe/debug/cells-mcp`. All processes for this test must
+use the same directory. Start the agent with this server and ask it to
+
+1. Call `preview_cell` with `{"class":"nano","image":"busybox","ttl":180}`.
+2. If the decision is `fits`, call `run_cell_probe` once with `{"n":58}`.
+3. Check the returned sum against n(n+1)(2n+1)/6, the zero exit code and
+   both removal flags. For 58 the expected sum is 66,729.
+
+The tool accepts an integer from 1 through 1000. It starts a private Cell
+with networking disabled, computes the sum of squares in the guest, and
+requests deletion even when guest execution fails. The controller enforces
+admission and ownership. Preview is advisory and cannot authorize a launch.
+
+The launcher directory records three operation keys in `intent.json` before
+launch. A second valid call cannot reuse that directory, even after restart.
+On a disconnect or missing receipt, **do not retry**. Check the recorded
+run, exec and delete keys with `cells-ctl operation <key>` as the operator.
+A process exit can interrupt cleanup. Verify the Cell is gone and the
+runner quota has recovered after deletion or 180-second lease expiry.
+Remove the temporary server registration after testing. Keep the journal
+for reconciliation.

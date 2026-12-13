@@ -83,9 +83,12 @@ name = "cells-mcp"
 version = "0.1.0"
 dependencies = [
  "cells-core",
+ "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "rmcp",
+ "schemars",
+ "serde",
  "serde_json",
  "tokio",
 ]
