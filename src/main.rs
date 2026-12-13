@@ -1,7 +1,11 @@
 //! Local stdio only. The trusted launcher selects one service runner.
-//! No URL, host, credential, shell input or lifecycle action is a tool parameter.
+//! Only the opt-in workspace tool accepts guest source. It never runs locally.
+#[cfg(any(feature = "probe", feature = "workspace"))]
+mod job;
 #[cfg(feature = "probe")]
 mod probe;
+#[cfg(feature = "workspace")]
+mod workspace;
 use cells_core::{
     api_client::{NAME, Remote},
     compute::label,
@@ -25,6 +29,8 @@ struct Cells {
     controller: std::sync::Arc<Remote>,
     #[cfg(feature = "probe")]
     probe_dir: Option<PathBuf>,
+    #[cfg(feature = "workspace")]
+    workspace_dir: Option<PathBuf>,
     preview_slot: Semaphore,
 }
 
@@ -123,7 +129,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         tool_router
     };
+    #[cfg(feature = "workspace")]
+    let workspace_dir = env::var_os("CELLS_WORKSPACE_DIR").map(PathBuf::from);
+    #[cfg(feature = "workspace")]
+    let tool_router = if workspace_dir.is_some() {
+        tool_router + Cells::workspace_router()
+    } else {
+        tool_router
+    };
     let server = Cells {
+        #[cfg(feature = "workspace")]
+        workspace_dir,
         controller: controller.into(),
         #[cfg(feature = "probe")]
         probe_dir,

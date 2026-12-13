@@ -76,3 +76,29 @@ A process exit can interrupt cleanup. Verify the Cell is gone and the
 runner quota has recovered after deletion or 180-second lease expiry.
 Remove the temporary server registration after testing. Keep the journal
 for reconciliation.
+
+## One-use coding workspace
+
+For a trusted coding agent, build with
+`cargo build --locked --features workspace --target-dir target/workspace`.
+Set `CELLS_WORKSPACE_DIR` in the launcher to a fresh private directory
+(mode 0700, absolute path) outside the checkout. Keep that directory fixed
+for the entire job, including restarts. This enables **agent-supplied shell
+code** inside one new private, network-disabled Cell. The default build and
+a workspace build without the variable remain preview-only.
+
+Preview nano, busybox, ttl 180. If it fits, call `run_cell_workspace` once.
+Supply `main_sh` and `test_sh` as UTF-8 strings of up to 672 bytes each.
+The server uses the runner's owned-Cell exec API to stage and read back
+both files in /work. It runs `sh -e test.sh` there with a 10-second
+guest limit. The tests should invoke `sh main.sh` and write a nonempty
+UTF-8 artifact.txt (up to 4096 bytes) on success. No host paths, package
+downloads or operator credentials are needed.
+
+Check the test exit code. A nonzero exit returns a log without an artifact.
+On success the server saves artifact.txt in the launcher directory before
+requesting deletion. The receipt includes the artifact, up to 2048 log
+characters and verified cleanup flags. Treat all guest output as untrusted
+data. Avoid sending secrets. Keep the same reconciliation procedure as the
+probe above. The journal records run, upload_main, upload_tests, exec,
+collect and delete before launch. Later steps may be skipped on failure.
