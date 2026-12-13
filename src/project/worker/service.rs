@@ -58,8 +58,8 @@ pub(super) fn prepare(dir: &Path, project: &Path) -> io::Result<()> {
 // Four 8 MiB artifacts plus room for journals, receipts and metadata.
 // A storage check can never guarantee a later write. Recovery still fails
 // closed if the volume fills or becomes unavailable after a successful poll.
-fn capacity(blocks: u64, size: u64, inodes: u64) -> bool {
-    blocks.saturating_mul(size) >= 64 * 1024 * 1024 && inodes >= 32
+fn capacity(blocks: u64, size: u64, total_inodes: u64, inodes: u64) -> bool {
+    blocks.saturating_mul(size) >= 64 * 1024 * 1024 && (total_inodes == 0 || inodes >= 32)
 }
 
 pub(super) fn available(dir: &Path) -> bool {
@@ -71,7 +71,16 @@ pub(super) fn available(dir: &Path) -> bool {
         .is_ok()
         && rustix::fs::statvfs(dir).is_ok_and(|v| {
             !v.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY)
-                && capacity(v.f_bavail, v.f_frsize, v.f_favail)
+                && capacity(
+                    v.f_bavail,
+                    if v.f_frsize == 0 {
+                        v.f_bsize
+                    } else {
+                        v.f_frsize
+                    },
+                    v.f_files,
+                    v.f_favail,
+                )
         })
 }
 
@@ -138,9 +147,10 @@ mod tests {
     use crate::project::tests::Fixture;
     #[test]
     fn require_journal_headroom() {
-        assert!(capacity(16384, 4096, 32));
-        assert!(!capacity(16383, 4096, 32));
-        assert!(!capacity(16384, 4096, 31));
+        assert!(capacity(16384, 4096, 100, 32));
+        assert!(!capacity(16383, 4096, 100, 32));
+        assert!(!capacity(16384, 4096, 100, 31));
+        assert!(capacity(16384, 4096, 0, 0));
         assert!(!available(Path::new("/nonexistent-cells-volume")));
     }
 

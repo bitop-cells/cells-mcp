@@ -296,7 +296,8 @@ pub(crate) async fn run(
                         };
                         health.set(false);
                         eprintln!(
-                            "Cannot validate or persist controller claim. No launch attempted. Reconcile before restarting."
+                            "Cannot validate or persist controller claim ({:?}). No launch attempted. Reconcile before restarting.",
+                            e.kind()
                         );
                         shutdown.wait().await;
                         return Ok(());

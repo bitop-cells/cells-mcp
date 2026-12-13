@@ -243,3 +243,22 @@ fn grant_denial_and_outage_never_turn_into_a_busy_loop() {
     assert_eq!(next_poll(10, &empty, false), Some(2));
     assert_eq!(next_poll(10, &Err(StatusCode::BAD_REQUEST), true), None);
 }
+
+#[test]
+fn invalid_or_conflicting_claim_never_replaces_a_pending_receipt() {
+    let f = Fixture::new();
+    let project = f.project();
+    let id = "4".repeat(32);
+    let mut claim = json!({"task_id":id,"claim_id":"5".repeat(32),"plan_sha256":"0".repeat(64),"resources":{"class":"nano","image":"busybox","ttl":120}});
+    assert!(record_claim(&project, claim.clone()).is_err());
+    assert!(Pending::restore(&project).unwrap().is_none());
+    claim["plan_sha256"] = json!(project.digest());
+    record_claim(&project, claim.clone()).unwrap();
+    claim["claim_id"] = json!("6".repeat(32));
+    assert!(record_claim(&project, claim).is_err());
+    assert_eq!(
+        Pending::restore(&project).unwrap().unwrap().claim_id,
+        "5".repeat(32)
+    );
+    assert!(!project.task(&id).unwrap().exists());
+}
