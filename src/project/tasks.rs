@@ -579,6 +579,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_scoped_running_detail_exposes_output() {
+        let plan = approved(&account(), "bot").unwrap();
+        let id = "a".repeat(32);
+        let mut body = json!({"task_id":id,"project":"test-project","agent":"bot","revision":"f".repeat(40),
+            "state":"running","step":"test.sh","cleanup":"pending","created_at":1,"updated_at":1,"report":null,
+            "live_log":"🧪".repeat(1024)});
+        let input: Status =
+            serde_json::from_value(json!({"task_id":id,"metadata_only":true})).unwrap();
+        let d = read_status(&input, &Semaphore::new(1), || {
+            std::future::ready(detail(body.clone(), &id, &plan, "bot"))
+        })
+        .await
+        .unwrap()
+        .0;
+        assert!(d.live_log.is_none());
+        for (k, v) in [
+            ("step", Value::Null),
+            ("state", json!("succeeded")),
+            ("live_log", json!("x".repeat(1025))),
+        ] {
+            let original = body[k].take();
+            body[k] = v;
+            assert!(detail(body.clone(), &id, &plan, "bot").is_err());
+            body[k] = original;
+        }
+    }
+
     #[test]
     fn fixed_paths_and_ledger_keys() {
         for bad in ["", "../tasks", &"A".repeat(32), &"a".repeat(33)] {

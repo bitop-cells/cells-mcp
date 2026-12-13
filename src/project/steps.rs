@@ -29,6 +29,37 @@ impl Budget {
     }
 }
 
+// Reserve time for the start RPC even when the announcement stalls.
+pub(super) async fn announce(
+    budget: Option<Budget>,
+    send: impl Future<Output = bool>,
+) -> Result<bool, String> {
+    let Some(budget) = budget else {
+        return Ok(send.await);
+    };
+    let until = budget
+        .stop
+        .checked_sub(PROBE_MARGIN)
+        .filter(|t| *t > Instant::now())
+        .ok_or_else(|| EXPIRED.to_owned())?;
+    Ok(tokio::time::timeout_at(until, send).await.unwrap_or(false))
+}
+
+async fn publish(
+    published: &mut Option<String>,
+    retry: bool,
+    log: &str,
+    next: Instant,
+    send: impl Future<Output = bool>,
+) {
+    if !retry
+        && published.as_deref() != Some(log)
+        && tokio::time::timeout_at(next, send).await.unwrap_or(false)
+    {
+        *published = Some(log.to_owned());
+    }
+}
+
 // Even when a four-second interval would overshoot, leave time to observe
 // a script that finished just before the deadline. Never spin at the cutoff.
 fn next_probe(now: Instant, deadline: Instant, poll: u32) -> Option<Instant> {
@@ -200,17 +231,15 @@ async fn observe<F: Future<Output = Result<Value, job::OperationError>> + Send>(
         };
         // Publish only changed output using the existing space between probes.
         // Progress is a replaceable controller sample, never a guest command.
-        if let Some((active, task, _)) = progress
-            && !retry
-            && published.as_ref() != Some(&step.log)
-            && tokio::time::timeout_at(
+        if let Some((active, task, _)) = progress {
+            publish(
+                &mut published,
+                retry,
+                &step.log,
                 next,
                 active.progress(task, &step.script, index, poll, &step.log),
             )
-            .await
-            .is_ok_and(|ok| ok)
-        {
-            published = Some(step.log.clone());
+            .await;
         }
         tokio::time::sleep_until(next).await;
     }
@@ -219,6 +248,40 @@ async fn observe<F: Future<Output = Result<Value, job::OperationError>> + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exhausted_lease_never_announces_another_step() {
+        let budget = Budget {
+            stop: Instant::now() + PROBE_MARGIN,
+            step: Duration::from_secs(12),
+        };
+        assert!(
+            announce(Some(budget), async { panic!("sent progress") })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_heals_silence_and_skips_duplicates_and_retries() {
+        let next = Instant::now() + Duration::from_secs(1);
+        let mut sent = None;
+        publish(&mut sent, false, "", next, async { true }).await;
+        assert_eq!(sent.as_deref(), Some(""));
+        publish(&mut sent, false, "", next, async { panic!("duplicate") }).await;
+        publish(&mut sent, true, "new", next, async { panic!("retry") }).await;
+        publish(
+            &mut sent,
+            false,
+            "new",
+            Instant::now(),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(sent.as_deref(), Some(""));
+        publish(&mut sent, false, "new", next, async { true }).await;
+        assert_eq!(sent.as_deref(), Some("new"));
+    }
 
     fn sample() -> Step {
         Step {
