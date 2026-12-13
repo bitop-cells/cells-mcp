@@ -342,3 +342,14 @@ digest, binary hash and both source revisions to Ed25519 and ML-DSA-65
 signatures. Verify against separately pinned public keys using the binary
 extracted from the image. Project data, credentials and journals stay out
 of the image.
+
+### Offline verification project
+
+The repository includes a self-contained [verification script](verify-offline.sh)
+for a disposable, network-disabled Cell. Package just that script with
+`--include verify-offline.sh --step verify-offline.sh --artifact checks.txt`
+at a reviewed commit. It checks a known SHA-256 vector and compression
+round-trip, then writes one text artifact to the parent of the extracted
+project. Run it only in an empty disposable project directory with a
+disposable parent. The script needs no package installation or credentials.
+Check the exact report and verified cleanup independently after submission.
