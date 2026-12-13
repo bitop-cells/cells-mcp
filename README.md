@@ -441,3 +441,40 @@ python3 -B deploy/executor_release.py --mac-arm64 --stage "$STAGE" \
 The desktop manifest has its own signing context and binds the binary
 digest and both source revisions. The Linux executor remains pinned to
 its separate image and signed manifest.
+
+## Offline planner
+
+The [planner-only CLI](https://github.com/bitop-cells/cells-cli#planner-only-guest-build)
+is an offline application workload. The launcher packages a verified Linux
+amd64 executable, one script and five sample JSON files. The script tests
+placement, an unschedulable request and invalid input. Its only declared
+artifact is `plan.json`. The sample hosts are fictional.
+
+From a trusted checkout, run the release verifier with Python 3 and
+`cryptography==50.0.1`. Obtain the Ed25519 and ML-DSA-65 public keys
+independently. Pin the reviewed CLI and core commits. Use a private new
+output directory, a dedicated runner and the expected release manifest.
+
+```sh
+python3 -B deploy/planner_release.py --verify-with "$PUBLIC_KEYS" \
+  --binary "$BUILD/cells-ctl" --release "$BUILD/planner.json" \
+  --cli "$CLI_COMMIT" --core "$CORE_COMMIT" \
+  --repo ../cells-cli --runner "$RUNNER" --out "$NEW_PROJECT"
+CELLS_PROJECT_DIR="$NEW_PROJECT" CELLS_RUNNER_PRINCIPAL="$RUNNER" \
+  target/project/debug/cells-mcp task-plan
+```
+
+Verification checks the exact executable bytes and both source IDs
+before reading the script and fixtures from the CLI commit. Review the
+resulting plan digest before granting access. The general Git packager
+has no command-line option to supply an external executable. The agent
+can only submit the project approved by the controller.
+
+For maintainers, build twice into separate new directories with
+`cells-cli/build-planner`. Check both input records and run the application
+tests. To sign, replace `--verify-with "$PUBLIC_KEYS"` with
+`--sign-with "$SIGNING_KEYS" --rebuild "$SECOND_BUILD"` and omit
+`--repo`, `--runner` and `--out`. Signing compares the commit records
+and binaries and requires a new release file. The signer is responsible
+for the trusted build environment. A signature does not attest a guest's
+execution or authorize a task.

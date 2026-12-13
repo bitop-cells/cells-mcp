@@ -27,7 +27,7 @@ def safe(path):
         )
 
 
-def archive(repo, revision, selected, steps):
+def archive(repo, revision, selected, steps, *, app=None):
     git = ["git", "--no-replace-objects", "--literal-pathspecs", "-C", repo]
     commit = sp.check_output(
         [*git, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
@@ -40,7 +40,7 @@ def archive(repo, revision, selected, steps):
     paths = sorted(set(selected + steps))
     tree = sp.check_output([*git, "ls-tree", "-rlz", commit, "--", *paths])
     files = {}
-    total = 0
+    total = 0 if app is None else len(app)
     for entry in tree.split(b"\0")[:-1]:
         flags, name = entry.split(b"\t", 1)
         mode, kind, oid, size = flags.split()
@@ -52,10 +52,15 @@ def archive(repo, revision, selected, steps):
         )
         total += int(size)
         check(
-            total <= 32 * 1024**2 and len(files) < 4096,
+            total <= 32 * 1024**2 and len(files) + int(app is not None) < 4096,
             "Source exceeds 32 MiB or 4096 files",
         )
         files[name] = (oid, int(size), int(mode, 8) & 0o777)
+    if app is not None:
+        check(
+            not any(n.split("/")[0].lower() == "app" for n in files),
+            "Reserved app path",
+        )
     for path in paths:
         check(
             path in files
@@ -70,6 +75,11 @@ def archive(repo, revision, selected, steps):
         gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as gz,
         tarfile.open(fileobj=gz, mode="w|", format=tarfile.USTAR_FORMAT) as tar,
     ):
+        # Only the offline planner verifier supplies these already verified bytes.
+        if app is not None:
+            entry = tarfile.TarInfo("app")
+            entry.size, entry.mode = len(app), 0o755
+            tar.addfile(entry, io.BytesIO(app))
         with sp.Popen(
             [*git, "cat-file", "--batch"], stdin=sp.PIPE, stdout=sp.PIPE
         ) as proc:
@@ -95,7 +105,7 @@ def archive(repo, revision, selected, steps):
     return commit, stream.getvalue()
 
 
-def prepare(repo, revision, runner, out, include, step, artifact):
+def prepare(repo, revision, runner, out, include, step, artifact, *, app=None):
     check(
         runner != "operator" and re.fullmatch(r"[a-z][a-z0-9-]{0,31}(?<!-)", runner),
         "Invalid runner",
@@ -115,7 +125,7 @@ def prepare(repo, revision, runner, out, include, step, artifact):
             and name not in ("source.tar.gz", "project"),
             "Invalid script or artifact name",
         )
-    commit, source = archive(repo, revision, include, step)
+    commit, source = archive(repo, revision, include, step, app=app)
     manifest = dict(
         revision=commit,
         runner=runner,

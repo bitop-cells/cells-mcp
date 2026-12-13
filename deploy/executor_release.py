@@ -24,6 +24,8 @@ def canonical(value):
 
 
 def payload(manifest):
+    if manifest.get("kind") == "offline-planner":
+        return b"bitop-cells/offline-planner/v1\0" + canonical(manifest)
     if manifest.get("platform") == "darwin/arm64":
         return b"bitop-cells/desktop/v1\0" + canonical(manifest)
     return b"bitop-cells/executor/v1\0" + canonical(manifest)
