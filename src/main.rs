@@ -1,4 +1,4 @@
-//! Local stdio only. The trusted launcher selects one service runner.
+//! The launcher selects either a local tool server or a private task executor.
 //! Only the opt-in workspace tool accepts guest source. It never runs locally.
 #[cfg(any(feature = "probe", feature = "workspace"))]
 mod job;
@@ -148,13 +148,50 @@ impl Tools {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Local,
+    #[cfg(feature = "workspace")]
+    Plan,
+    #[cfg(feature = "workspace")]
+    Worker,
+    #[cfg(feature = "workspace")]
+    Submit,
+}
+
+fn mode(args: &[String], selected: Option<&str>) -> Result<Mode, &'static str> {
+    match (args, selected) {
+        ([], None) => Ok(Mode::Local),
+        #[cfg(feature = "workspace")]
+        ([], Some("submit")) => Ok(Mode::Submit),
+        #[cfg(feature = "workspace")]
+        ([cmd], None) if cmd == "task-worker" => Ok(Mode::Worker),
+        #[cfg(feature = "workspace")]
+        ([cmd], None) if cmd == "task-plan" => Ok(Mode::Plan),
+        _ => Err(
+            "Invalid launch mode. Use a workspace build for task-plan, task-worker or CELLS_TASK_MODE=submit separately.",
+        ),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let selected = env::var_os("CELLS_TASK_MODE")
+        .map(|v| v.into_string().map_err(|_| "invalid task mode"))
+        .transpose()?;
+    let launch = mode(&args, selected.as_deref())?;
+    let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "workspace")]
+    if launch == Mode::Plan {
+        let project = project::Project::configured(&principal)?;
+        println!("{}", serde_json::to_string(&project.info())?);
+        return Ok(());
+    }
     let dir = PathBuf::from(env::var_os("CELLS_RUNNER_DIR").ok_or("set CELLS_RUNNER_DIR")?);
     if !dir.is_absolute() {
         return Err("use an absolute runner directory".into());
     }
-    let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
     let controller = Remote::load(dir)?;
     let me = controller
         .send(
@@ -165,9 +202,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await
         .map_err(|_| "Cannot verify runner identity")?;
+    #[cfg(feature = "workspace")]
+    if launch == Mode::Submit {
+        return project::tasks::serve(controller, &me, &principal).await;
+    }
     if !expected_runner(&me, &principal) {
         return Err("Expected a named service runner".into());
     }
+    #[cfg(feature = "workspace")]
+    if launch == Mode::Worker {
+        if me["task_worker"] != true || me["file_transfer"] != "chunks-v1" {
+            return Err("Authenticated runner does not support task execution".into());
+        }
+        return project::worker::run(controller, project::Project::configured(&principal)?).await;
+    }
+    debug_assert_eq!(launch, Mode::Local);
     let tools = Tools::from_env();
     #[cfg(feature = "workspace")]
     let tools = if let Some(dir) = env::var_os("CELLS_PROJECT_DIR") {
@@ -209,6 +258,20 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use serde_json::json;
+    #[test]
+    fn task_modes_are_explicit_and_exclusive() {
+        assert_eq!(mode(&[], None), Ok(Mode::Local));
+        for name in ["task-plan", "task-worker"] {
+            let args = [name.to_owned()];
+            assert_eq!(mode(&args, None).is_ok(), cfg!(feature = "workspace"));
+            assert!(mode(&args, Some("submit")).is_err());
+        }
+        assert_eq!(
+            mode(&[], Some("submit")).is_ok(),
+            cfg!(feature = "workspace")
+        );
+        assert!(mode(&[], Some("unexpected")).is_err());
+    }
     #[test]
     fn role_substitution_is_rejected() {
         let mut me = json!({"principal":"builder","role":"runner","kind":"service","max_cells":1});

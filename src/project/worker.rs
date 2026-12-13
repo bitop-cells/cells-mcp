@@ -1,0 +1,274 @@
+//! Independent executor. One locked launcher directory holds one pending
+//! claim. On restart only the report is delivered, never the guest commands.
+use super::*;
+use hyper::StatusCode;
+use tasks::post;
+use tokio::time::sleep;
+
+const PENDING: &str = ".task-worker.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    task_id: String,
+    plan_sha256: String,
+    resources: Preview,
+    claim_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    task_id: String,
+    plan_sha256: String,
+    claim_id: String,
+}
+
+pub(super) struct Active {
+    pub(super) claim_id: String,
+    controller: Arc<Remote>,
+}
+
+impl Active {
+    pub(super) async fn journal(&self, id: &str, keys: &Keys) -> Result<(), String> {
+        let body = json!({"claim_id":self.claim_id,"run":keys.run,"delete":keys.delete});
+        let req = post(&format!("/v1/tasks/{id}/journal"), &body, None);
+        if !self
+            .controller
+            .send(req, 15)
+            .await
+            .is_ok_and(|r| r["ok"] == true)
+        {
+            return Err("Controller journal unconfirmed. Launch withheld.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn progress(&self, id: &str, step: &str) {
+        let body = json!({"claim_id":self.claim_id,"step":step});
+        let req = post(&format!("/v1/tasks/{id}/progress"), &body, None);
+        // Best effort only. A lost progress event cannot repeat a step.
+        if !self
+            .controller
+            .send(req, 2)
+            .await
+            .is_ok_and(|r| r["ok"] == true)
+        {
+            eprintln!("Progress not confirmed for task {id}");
+        }
+    }
+}
+
+impl Pending {
+    fn valid(&self, project: &Project) -> bool {
+        hex(&self.task_id, 32) && hex(&self.claim_id, 32) && self.plan_sha256 == project.digest()
+    }
+
+    fn restore(project: &Project) -> io::Result<Option<Self>> {
+        private(&project.dir)?;
+        let Some(data) = optional_json(&project.dir.join(PENDING), 2048)? else {
+            return Ok(None);
+        };
+        let pending: Self = serde_json::from_value(data)?;
+        if !pending.valid(project) {
+            return Err(io::Error::other(
+                "Unresolved claim belongs to another plan or is invalid",
+            ));
+        }
+        Ok(Some(pending))
+    }
+
+    fn report(&self, project: &Project, dir: &Path) -> io::Result<Option<Report>> {
+        // A crash can occur between persisting the claim and creating the task.
+        match private(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        }
+        let intent: Value = serde_json::from_slice(&read(&dir.join("intent.json"), 65536)?)?;
+        if intent["claim_id"] != self.claim_id
+            || intent["task_id"] != self.task_id
+            || intent["project"] != json!(project.manifest)
+            || !["run", "delete"]
+                .iter()
+                .all(|k| intent[*k].as_str().is_some_and(|s| hex(s, 32)))
+            || intent["run"] == intent["delete"]
+        {
+            return Err(io::Error::other("Claim and intent mismatch"));
+        }
+        match dir.join("report.json").symlink_metadata() {
+            Ok(_) => project.recover(&self.task_id, dir).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if optional_json(&dir.join("cleanup.json"), 1024)?.is_some() {
+                    return Err(io::Error::other("Cleanup receipt without report"));
+                }
+                project.failure(&self.task_id, dir)?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn finish(&self, project: &Project, controller: &Remote) -> io::Result<()> {
+        let path = format!("/v1/tasks/{}/finish", self.task_id);
+        let backoff = [
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        ];
+        let send = async |body: &Value| controller.send(post(&path, body, None), 15).await;
+        self.deliver(project, send, backoff).await.map_err(|e| {
+            io::Error::other(format!(
+                "Cannot confirm task {}. Preserve the pending claim and journal. \
+                 Verify the controller's recorded result, operation keys and cleanup before restarting. {e}",
+                self.task_id
+            ))
+        })
+    }
+
+    async fn deliver(
+        &self,
+        project: &Project,
+        mut send: impl AsyncFnMut(&Value) -> Result<Value, StatusCode>,
+        backoff: [Duration; 3],
+    ) -> io::Result<()> {
+        let dir = project.task(&self.task_id).map_err(io::Error::other)?;
+        let report = self.report(project, &dir)?;
+        let body = json!({"claim_id":self.claim_id,"report":report});
+        // Remember an attempted report *before* network I/O. After an ambiguous
+        // reply or restart we may only resend those exact bytes, never null.
+        let mut can_fallback = false;
+        if optional_json(&dir.join("rejection.json"), 1024)?.is_some() {
+            return Err(io::Error::other(
+                "The unconfirmed-result fallback already ran. Reconcile it manually.",
+            ));
+        }
+        let fingerprint =
+            json!({"claim_id":self.claim_id,"sha256":hash(body.to_string().as_bytes())});
+        match optional_json(&dir.join("delivery.json"), 1024)? {
+            Some(saved) if saved != fingerprint => {
+                return Err(io::Error::other("Journal changed after delivery attempt"));
+            }
+            None if report.is_some() => {
+                job::persist(&dir, "delivery.json", fingerprint.to_string().as_bytes())?;
+                can_fallback = true;
+            }
+            _ => {}
+        }
+        for (attempt, delay) in backoff.into_iter().enumerate() {
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+            match send(&body).await {
+                Ok(reply) if reply["ok"] == true => return acknowledge(project),
+                Err(s) if s.is_server_error() => continue,
+                // The controller binds the claim and never replaces a stored
+                // result. Only an immediate, definite rejection allows this.
+                Err(s @ (StatusCode::BAD_REQUEST | StatusCode::CONFLICT))
+                    if attempt == 0 && can_fallback =>
+                {
+                    let rejected = json!({"claim_id":self.claim_id,"status":s.as_u16()});
+                    job::persist(&dir, "rejection.json", rejected.to_string().as_bytes())?;
+                    eprintln!(
+                        "Controller rejected the report for task {}. Retaining the original journal.",
+                        self.task_id
+                    );
+                    if send(&json!({"claim_id":self.claim_id,"report":null}))
+                        .await
+                        .is_ok_and(|reply| reply["ok"] == true)
+                    {
+                        return acknowledge(project);
+                    }
+                    return Err(io::Error::other(
+                        "Unconfirmed-result fallback failed. Check the task ledger and reconcile manually.",
+                    ));
+                }
+                _ => break,
+            }
+        }
+        Err(io::Error::other(
+            "Finish unconfirmed. Do not resubmit the task.",
+        ))
+    }
+}
+
+fn acknowledge(project: &Project) -> io::Result<()> {
+    fs::remove_file(project.dir.join(PENDING))?;
+    fs::File::open(&project.dir)?.sync_all()
+}
+
+fn acquire(project: &Project) -> io::Result<fs::File> {
+    private(&project.dir)?;
+    let lock = fs::File::open(&project.dir)?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Project executor directory already locked"))?;
+    Ok(lock)
+}
+
+pub(crate) async fn run(
+    remote: Remote,
+    project: Project,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = acquire(&project)?;
+    let controller = Arc::new(remote);
+    if let Some(pending) = Pending::restore(&project)? {
+        pending.finish(&project, &controller).await?;
+    }
+    let body = json!({"plan_sha256":project.digest()});
+    let mut interval = 2;
+    loop {
+        let response = controller
+            .send(post("/v1/tasks/claim", &body, None), 15)
+            .await;
+        if response.is_ok() {
+            interval = 2;
+        }
+        match response {
+            Ok(v) if v.get("task") == Some(&Value::Null) => (),
+            Ok(mut v) => {
+                let claim: Claim = serde_json::from_value(v["task"].take())?;
+                let pending = Pending {
+                    task_id: claim.task_id.clone(),
+                    claim_id: claim.claim_id.clone(),
+                    plan_sha256: claim.plan_sha256.clone(),
+                };
+                if !pending.valid(&project) {
+                    return Err("Invalid task claim or plan mismatch".into());
+                }
+                job::persist(&project.dir, PENDING, &serde_json::to_vec(&pending)?)?;
+                let active = Active {
+                    claim_id: claim.claim_id,
+                    controller: controller.clone(),
+                };
+                let input = Run {
+                    task_id: claim.task_id,
+                    plan_sha256: claim.plan_sha256,
+                    resources: claim.resources,
+                };
+                if project
+                    .clone()
+                    .execute(controller.clone(), input, Some(&active))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("Task {} needs reconciliation", pending.task_id);
+                }
+                pending.finish(&project, &controller).await?;
+            }
+            Err(s) if s.is_server_error() => {
+                interval = (interval * 2).min(30);
+                eprintln!(
+                    "Task claim unavailable. No execution attempted. Retrying in {interval}s."
+                )
+            }
+            Err(_) => {
+                return Err(
+                    "Task worker claim denied. Verify the runner and project grant.".into(),
+                );
+            }
+        }
+        sleep(Duration::from_secs(interval)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

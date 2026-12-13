@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(super) struct Keys {
-    run: String,
+    pub run: String,
     pub exec: String,
     pub delete: String,
 }

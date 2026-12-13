@@ -1,8 +1,8 @@
 use super::*;
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = env::temp_dir().join(format!("cells-{}", job::key().unwrap()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         job::persist(&dir, "source.tar.gz", b"source").unwrap();
@@ -18,7 +18,7 @@ impl Fixture {
         .unwrap();
         Self(dir)
     }
-    fn project(&self) -> Project {
+    pub(super) fn project(&self) -> Project {
         Project::load(self.0.clone(), "builder").unwrap()
     }
 }
@@ -28,7 +28,7 @@ impl Drop for Fixture {
     }
 }
 
-fn request(project: &Project) -> Run {
+pub(super) fn request(project: &Project) -> Run {
     serde_json::from_value(
         json!({"task_id":"a".repeat(32),"plan_sha256":project.digest(),
         "resources":{"class":"micro","image":"ubuntu","ttl":300}}),
@@ -89,7 +89,7 @@ fn concurrent_claim_is_unique_and_receipt_is_bound_to_the_plan() {
     let input = request(&project);
     let dir = project.validate(&input).unwrap();
     let plan = std::thread::scope(|s| {
-        let run = || project.plan(&input, dir.clone()).ok();
+        let run = || project.plan(&input, dir.clone(), None).ok();
         let a = s.spawn(run);
         let b = s.spawn(run);
         let mut plans = [a.join().unwrap(), b.join().unwrap()].into_iter().flatten();

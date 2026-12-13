@@ -1,0 +1,229 @@
+use super::*;
+use crate::project::tests::{Fixture, request};
+
+#[test]
+fn worker_is_exclusive_and_does_not_restart_a_claim() {
+    let f = Fixture::new();
+    let project = f.project();
+    let lock = acquire(&project).unwrap();
+    assert!(acquire(&project).is_err());
+    drop(lock);
+    let _lock = acquire(&project).unwrap();
+    let input = request(&project);
+    let pending = Pending {
+        task_id: input.task_id.clone(),
+        plan_sha256: input.plan_sha256.clone(),
+        claim_id: "2".repeat(32),
+    };
+    assert!(Pending::restore(&project).unwrap().is_none());
+    job::persist(
+        &project.dir,
+        PENDING,
+        &serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let mut restored = Pending::restore(&project).unwrap().unwrap();
+    let dir = project.task(&input.task_id).unwrap();
+    assert!(restored.report(&project, &dir).unwrap().is_none());
+    assert!(!dir.exists());
+    let plan = project
+        .plan(&input, dir.clone(), Some(&pending.claim_id))
+        .unwrap();
+    let intent: Value =
+        serde_json::from_slice(&read(&dir.join("intent.json"), 65536).unwrap()).unwrap();
+    assert_eq!(intent["run"], plan.keys.run);
+    assert_eq!(intent["delete"], plan.keys.delete);
+    assert_eq!(intent["claim_id"], pending.claim_id);
+    assert!(restored.report(&project, &dir).unwrap().is_none());
+    let body = json!({"task_id":input.task_id,"plan_sha256":project.digest(),"revision":project.manifest.revision,
+           "sha256":project.manifest.sha256,"cell_id":format!("c-{}","3".repeat(32)),"generation":1,
+           "steps":[],"artifacts":[],"missing":[],"cleanup_verified":true});
+    job::persist(&dir, "report.json", body.to_string().as_bytes()).unwrap();
+    assert!(
+        !restored
+            .report(&project, &dir)
+            .unwrap()
+            .unwrap()
+            .cleanup_verified
+    );
+    restored.claim_id = "4".repeat(32);
+    assert!(restored.report(&project, &dir).is_err());
+    let mut changed = project.clone();
+    changed.manifest.steps.reverse();
+    assert!(Pending::restore(&changed).is_err());
+}
+
+const IMMEDIATE: [Duration; 3] = [Duration::ZERO; 3];
+
+fn ready(project: &Project) -> (Pending, PathBuf) {
+    let input = request(project);
+    let pending = Pending {
+        task_id: input.task_id.clone(),
+        plan_sha256: input.plan_sha256.clone(),
+        claim_id: "2".repeat(32),
+    };
+    job::persist(
+        &project.dir,
+        PENDING,
+        &serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let dir = project.task(&input.task_id).unwrap();
+    project
+        .plan(&input, dir.clone(), Some(&pending.claim_id))
+        .unwrap();
+    let body = json!({"task_id":input.task_id,"plan_sha256":project.digest(),
+        "revision":project.manifest.revision,"sha256":project.manifest.sha256,
+        "cell_id":format!("c-{}","3".repeat(32)), "generation":1,"steps":[],
+        "artifacts":[],"missing":[],"cleanup_verified":false});
+    job::persist(&dir, "report.json", body.to_string().as_bytes()).unwrap();
+    (pending, dir)
+}
+
+async fn blocked(project: &Project) {
+    let restart = Pending::restore(project).unwrap().unwrap();
+    let delivered = restart
+        .deliver(
+            project,
+            async |_: &Value| panic!("Must not send a finish"),
+            IMMEDIATE,
+        )
+        .await;
+    assert!(delivered.is_err());
+    assert!(Pending::restore(project).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn restart_retains_claim_until_journals_are_readable() {
+    let f = Fixture::new();
+    let project = f.project();
+    let (pending, dir) = ready(&project);
+    let report = dir.join("report.json");
+    let bytes = fs::read(&report).unwrap();
+    fs::write(&report, b"{").unwrap();
+    blocked(&project).await;
+    fs::remove_file(&report).unwrap();
+    fs::create_dir(&report).unwrap();
+    blocked(&project).await;
+    fs::remove_dir(&report).unwrap();
+    fs::write(&report, &bytes).unwrap();
+    for name in ["cleanup.json", "failure.json"] {
+        fs::write(dir.join(name), b"{}").unwrap();
+        blocked(&project).await;
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    assert!(!dir.join("delivery.json").exists());
+    let restart = Pending::restore(&project).unwrap().unwrap();
+    restart
+        .deliver(
+            &project,
+            async |body: &Value| {
+                assert_eq!(body["claim_id"], pending.claim_id);
+                assert_eq!(body["report"]["task_id"], pending.task_id);
+                Ok(json!({"ok":true}))
+            },
+            IMMEDIATE,
+        )
+        .await
+        .unwrap();
+    assert!(Pending::restore(&project).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_a_definitive_rejection_allows_one_fallback() {
+    for (status, success) in [
+        (StatusCode::BAD_REQUEST, true),
+        (StatusCode::CONFLICT, false),
+    ] {
+        let f = Fixture::new();
+        let project = f.project();
+        let (pending, dir) = ready(&project);
+        let report = fs::read(dir.join("report.json")).unwrap();
+        let mut bodies = vec![];
+        let result = pending
+            .deliver(
+                &project,
+                async |body: &Value| {
+                    bodies.push(body.clone());
+                    match bodies.len() {
+                        1 => Err(status),
+                        2 if success => Ok(json!({"ok":true})),
+                        2 => Err(StatusCode::BAD_GATEWAY),
+                        _ => panic!("Fallback retried"),
+                    }
+                },
+                IMMEDIATE,
+            )
+            .await;
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0]["report"].is_object());
+        assert_eq!(
+            bodies[1],
+            json!({"claim_id":pending.claim_id,"report":null})
+        );
+        assert_eq!(report, fs::read(dir.join("report.json")).unwrap());
+        assert!(dir.join("rejection.json").is_file());
+        if success {
+            assert!(Pending::restore(&project).unwrap().is_none());
+        } else {
+            blocked(&project).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_delivery_only_retries_the_identical_result_across_restarts() {
+    let f = Fixture::new();
+    let project = f.project();
+    let (pending, dir) = ready(&project);
+    let mut bodies = Vec::new();
+    let result = pending
+        .deliver(
+            &project,
+            async |body: &Value| {
+                bodies.push(body.clone());
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            },
+            IMMEDIATE,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b == &bodies[0] && b["report"].is_object())
+    );
+    let restart = Pending::restore(&project).unwrap().unwrap();
+    let result = restart
+        .deliver(
+            &project,
+            async |body: &Value| {
+                assert_eq!(&bodies[0], body);
+                Err(StatusCode::CONFLICT)
+            },
+            IMMEDIATE,
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!dir.join("rejection.json").exists());
+    let path = dir.join("report.json");
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    blocked(&project).await;
+    fs::write(&path, original).unwrap();
+    let restart = Pending::restore(&project).unwrap().unwrap();
+    restart
+        .deliver(
+            &project,
+            async |body: &Value| {
+                assert_eq!(&bodies[0], body);
+                Ok(json!({"ok":true}))
+            },
+            IMMEDIATE,
+        )
+        .await
+        .unwrap();
+    assert!(Pending::restore(&project).unwrap().is_none());
+}

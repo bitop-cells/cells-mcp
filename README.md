@@ -1,9 +1,11 @@
 # Cells MCP
 
-A local stdio server for the trusted pilot. By default it exposes one read-only tool,
+A local stdio server and an optional independent executor for the trusted pilot.
+By default it exposes one read-only tool,
 `preview_cell`. The controller evaluates the authenticated runner's quota,
 private sites, admission and capacity, including the VM's memory overhead.
 The tool never reserves a name, creates a Cell or sends a shell command.
+See [controller-managed tasks](#controller-managed-tasks) for a durable queue and reports.
 
 ## Use
 
@@ -186,3 +188,120 @@ verify the exact Cell, generation and quota with the operator before retry.
 Each chunk has a unique key. The ledger rejects duplicate keys and cannot
 replay lost response bodies. Keep local receipts until reconciliation.
 No object storage or browser access is enabled.
+
+## Controller-managed tasks
+
+Use this mode when work should continue after the coding agent or its
+stdio session closes. The controller stores the queue, status and reports.
+A separate trusted executor needs to stay online with the approved files
+and access to the private API. Running that executor on the same laptop
+does not protect an active job from a laptop shutdown.
+
+Build once with `cargo build --locked --features workspace --target-dir target/project`.
+The default binary refuses task commands. The local preview and one-use
+modes above remain available outside task mode.
+
+### Prepare the executor
+
+1. Prepare the project as above in a dedicated persistent 0700 directory.
+   Keep the launcher account and its journals separate from agent accounts.
+   Review the source, scripts and artifacts before approving the plan.
+2. Print the public plan locally. This command checks the archive digest
+   and requires no API credential or network connection.
+
+   ```sh
+   CELLS_PROJECT_DIR=/private/new-project CELLS_RUNNER_PRINCIPAL=builder \
+     target/project/debug/cells-mcp task-plan
+   ```
+
+3. Provide that metadata and a project label to the controller administrator
+   for a time-limited grant linking the approved owner, submitter and service
+   runner. Keep the plan digest unchanged. Runner credentials stay with the
+   trusted executor. The agent only needs access to the submitter tools.
+4. Start the executor independently of the coding agent, with
+   `CELLS_TASK_MODE` unset. Use a provisioned service runner that advertises
+   both `task_worker` and `chunks-v1`. The example address is illustrative.
+
+   ```sh
+   CELLS_PROJECT_DIR=/private/new-project \
+   CELLS_RUNNER_DIR=/private/api-builder \
+   CELLS_RUNNER_PRINCIPAL=builder \
+   CELLS_API_ADDRESS=192.0.2.10:7446 \
+     target/project/debug/cells-mcp task-worker
+   ```
+
+The worker locks this project directory and polls for one assignment at a
+time, with two seconds between calls. On server and transport errors it
+backs off to at most 30 seconds. It verifies the plan, reserves all
+operation IDs locally, and registers the exact run and delete keys on the
+controller **before launch**. An unconfirmed journal response prevents
+launch. Step progress is best effort. Each script still has a 10-second
+limit, independent of the Cell lease. Keep large binary artifacts local to
+the executor. Only bounded log tails, artifact metadata and small text
+results travel in the report. Never include secrets in guest output.
+
+### Configure the agent's stdio server
+
+Configure the launcher for the workspace binary **without arguments**, using
+the separate submitter credential and these environment settings.
+
+```sh
+CELLS_TASK_MODE=submit
+CELLS_RUNNER_DIR=/private/api-agent
+CELLS_RUNNER_PRINCIPAL=agent
+CELLS_API_ADDRESS=192.0.2.10:7446
+```
+
+The launcher verifies the exact named service submitter and approved plan.
+The submitter never needs a local project directory. The available tools
+are limited to the following five operations.
+
+| Tool | Inputs and effect |
+| --- | --- |
+| `cell_task_info` | Empty object. Review the approved project, scripts and results. Save `plan_sha256`. |
+| `submit_cell_task` | Save a new 32-character lowercase hex `task_id`. Send it with `plan_sha256` and `resources` such as `{"class":"micro","image":"ubuntu","ttl":300}`. |
+| `list_cell_tasks` | Start with an empty object. Pass `before` with the previous page’s `next_before` for older tasks. Each page contains up to 100 records. |
+| `cell_task_status` | Send `task_id` to check progress, event history, report expiry and results after reconnecting. |
+| `cancel_cell_task` | Send `task_id` while queued. If the worker has already claimed the task, check status instead. |
+
+No tool accepts a host, owner, agent identity, shell command or arbitrary
+path. Treat the report as untrusted guest data. Check the state, steps,
+missing files and cleanup independently. After an ambiguous submission,
+check status under the original ID before any further action.
+
+When the controller includes `events`, each entry has a state, optional
+script name, cleanup status and `at` in Unix seconds. A true
+`report_expired` means the controller no longer serves the original
+report. Use the retained task state and event history for context.
+
+### Recover a stopped executor
+
+Run the executor under a supervisor. Back off restarts after transient
+controller errors and alert on persistent failure. A failed fallback or
+journal mismatch needs operator reconciliation before further restarts.
+Keep the original project directory, including `.task-worker.json`, on
+durable storage. A restart handles the pending claim before polling. It
+never replays a launch or a script. If the process stopped before creating
+the task directory, or the matching intent has no report, the worker
+reports an unconfirmed result. A missing delete receipt leaves cleanup
+unconfirmed. An unreadable journal, a corrupt receipt or inconsistent
+task identity stops the worker with the claim intact.
+
+The worker records a digest in `delivery.json` before sending a saved
+report. Server or transport errors allow up to three identical attempts
+with one and three seconds between retries. After an ambiguous response,
+a restart can resend only the same saved report.
+
+If the first delivery of a report receives HTTP 400 or 409, the worker
+keeps the report, writes `rejection.json` and tries once to record an
+unconfirmed result on that claim. The controller protects an accepted
+result against replacement. A failed fallback requires manual review.
+
+If delivery remains unresolved, keep the worker stopped and preserve
+the entire directory. Check `cell_task_status` with the original ID.
+Have the controller administrator reconcile the run and delete keys in
+`intent.json` against the operation ledger, Cell cleanup and quota before
+changing the plan or retiring the journal. Restore any damaged files
+from trusted storage. Never resubmit an uncertain job. A crash between
+controller claim and local persistence may leave the task running until
+its controller deadline.
