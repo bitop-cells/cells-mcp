@@ -1,12 +1,13 @@
 """Disposable keys only. Refuse substitutions even with a valid signature pair."""
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization as ser
-from executor_release import KEYS, describe, sign, verify
+from executor_release import KEYS, canonical, describe, sign, verify
 
 
 class ExecutorRelease(unittest.TestCase):
@@ -56,6 +57,19 @@ class ExecutorRelease(unittest.TestCase):
             self.assertNotIn("image", client)
             signed = sign(keys, client)
             verify(public, signed, client)
+            # Sign the exact desktop bytes under the Linux context. A mismatch
+            # must fail cryptographic verification, not just manifest equality.
+            other = b"bitop-cells/executor/v1\0" + canonical(client)
+            swapped = {
+                label: base64.b64encode(
+                    ser.load_der_private_key(
+                        (keys / (label + ".key")).read_bytes(), password=None
+                    ).sign(other)
+                ).decode("ascii")
+                for label in KEYS
+            }
+            with self.assertRaises(InvalidSignature):
+                verify(public, dict(signed, signatures=swapped), client)
             with self.assertRaises(ValueError):
                 verify(public, signed, expected)
             binary.write_text("modified")
