@@ -84,8 +84,8 @@ For a trusted coding agent, build with
 Set `CELLS_WORKSPACE_DIR` in the launcher to a fresh private directory
 (mode 0700, absolute path) outside the checkout. Keep that directory fixed
 for the entire job, including restarts. This enables **agent-supplied shell
-code** inside one new private, network-disabled Cell. The default build and
-a workspace build without the variable remain preview-only.
+code** inside one new private, network-disabled Cell. The default build is preview-only. A workspace build with both workspace
+and project directories unset also stays preview-only.
 
 Preview nano, busybox, ttl 180. If it fits, call `run_cell_workspace` once.
 Supply `main_sh` and `test_sh` as UTF-8 strings of up to 672 bytes each.
@@ -102,3 +102,87 @@ characters and verified cleanup flags. Treat all guest output as untrusted
 data. Avoid sending secrets. Keep the same reconciliation procedure as the
 probe above. The journal records run, upload_main, upload_tests, exec,
 collect and delete before launch. Later steps may be skipped on failure.
+
+## Pinned project jobs
+
+Use this separate opt-in mode for **small, reviewed offline projects**. The
+trusted launcher selects committed Git files, scripts and permitted outputs.
+The agent chooses resources and supplies a new task ID. This requires a
+controller advertising `chunks-v1` and managed guests with file transfer.
+The isolated integration test uses a container as the worker substitute.
+Live microVM verification is still pending.
+
+### Prepare the launcher
+
+Build a separate binary. In a trusted checkout, review the commit and all
+selected files first. For example, a project with two root-level scripts
+might run `cp vendor/expected.txt expected.txt` in prepare.sh, then
+`cmp expected.txt src/actual.txt > ../report.txt` in test.sh. These
+commands use standard shell utilities. Both run from /work/project.
+A script must put each declared result in its parent directory under /work.
+
+```sh
+cargo build --locked --features workspace --target-dir target/project
+python3 -B tools/prepare_project.py --repo /absolute/reviewed-repo \
+  --revision HEAD --runner builder --out /private/new-project \
+  --include src --include vendor --step prepare.sh --step test.sh \
+  --artifact report.txt
+```
+
+The helper reads regular Git blobs from the resolved commit, including the
+scripts. It skips working tree changes and refuses symlinks, submodules,
+hidden paths and common key filenames. Review contents for secrets yourself.
+Use plain ASCII filenames compatible with USTAR. The limit is 4096 files,
+32 MiB before compression and 8 MiB compressed. Include offline dependencies
+explicitly. Each of 1–8 scripts must be a root-level .sh file up to 100
+characters long. Declare 1–4 distinct artifact basenames of up to 128
+characters each. The output directory must be new.
+
+Configure the launcher for the absolute path to
+`target/project/debug/cells-mcp`, the runner environment above and
+`CELLS_PROJECT_DIR=/private/new-project`. Leave the other execution
+directories unset. Keep the launcher directory private (0700), writable
+only by its trusted account and fixed across restarts. A separate process
+or launcher per owner is required. This mode accepts one job at a time
+per process and permits multiple distinct jobs over its lifetime.
+
+### Agent workflow
+
+1. Read `cell_project_info`. Check the revision, source digest, runner,
+   ordered scripts and artifact list. Save the returned `plan_sha256`.
+2. Call `preview_cell` with nano or micro, busybox or ubuntu, and a lease
+   of 15–3600 seconds. Proceed only on a fit. The lease includes startup
+   and chunk transfers. An 8 MiB source and four 8 MiB artifacts can require
+   855 API calls and 1710 audit transitions for transfers alone. Prefer
+   small fixtures and leave time for cleanup. **Every script has a separate 10-second limit.**
+   No network, package access, host mounts or installed database are assumed.
+3. Generate and save a fresh 32-character lowercase hex task ID. Call
+   `run_cell_project` once with that `task_id`, the exact `plan_sha256` and
+   the preview input in `resources`. The tool checks the plan before launch.
+4. Verify `failure` is null, all expected steps ran with exit code zero,
+   `missing` is empty and `cleanup_verified` is true. A nonzero or unknown
+   exit stops subsequent scripts. Declared artifacts are still collected
+   after a script failure. Each step runs under `sh -e` and returns the
+   last 1024 log bytes, decoded as text. Treat output as untrusted.
+5. On disconnect, call `cell_project_status` with the same `task_id`.
+   It reads local results without re-execution. Restarting the launcher
+   requires a reachable controller to authenticate the runner. Never resubmit an uncertain
+   job under another ID. Input EOF lets an active job finish. Process loss,
+   storage failure or an expired lease still require reconciliation.
+
+### Receipts and recovery
+
+Each task has its own `task-<id>` directory. The write-once `intent.json`
+reserves all request IDs before launch. `cell.json` identifies the verified
+Cell and generation. Downloaded files are verified against SHA-256 and
+saved in `artifacts/` (8 MiB each). UTF-8 results up to 4096 bytes without
+NUL also appear inline. Each failed download has a name and reason.
+The tool saves `report.json` before deletion. Only a matching `cleanup.json`
+proves verified cleanup. Status combines the two. If deletion is uncertain,
+the result includes the saved report and a separate `cleanup_error` when available. `failure.json` records
+a launch or cleanup error when possible. A missing result is inconclusive.
+Compare the recorded request IDs with the private operation ledger, then
+verify the exact Cell, generation and quota with the operator before retry.
+Each chunk has a unique key. The ledger rejects duplicate keys and cannot
+replay lost response bodies. Keep local receipts until reconciliation.
+No object storage or browser access is enabled.

@@ -5,6 +5,8 @@ mod job;
 #[cfg(feature = "probe")]
 mod probe;
 #[cfg(feature = "workspace")]
+mod project;
+#[cfg(feature = "workspace")]
 mod workspace;
 use cells_core::{
     api_client::{NAME, Remote},
@@ -106,6 +108,8 @@ struct Tools {
     probe_dir: Option<PathBuf>,
     #[cfg(feature = "workspace")]
     workspace_dir: Option<PathBuf>,
+    #[cfg(feature = "workspace")]
+    project: Option<project::Project>,
 }
 
 impl Tools {
@@ -115,6 +119,8 @@ impl Tools {
             probe_dir: env::var_os("CELLS_PROBE_DIR").map(PathBuf::from),
             #[cfg(feature = "workspace")]
             workspace_dir: env::var_os("CELLS_WORKSPACE_DIR").map(PathBuf::from),
+            #[cfg(feature = "workspace")]
+            project: None,
         }
     }
 
@@ -129,6 +135,12 @@ impl Tools {
         #[cfg(feature = "workspace")]
         let tools = if self.workspace_dir.is_some() {
             tools + Cells::workspace_router()
+        } else {
+            tools
+        };
+        #[cfg(feature = "workspace")]
+        let tools = if self.project.is_some() {
+            tools + Cells::project_router()
         } else {
             tools
         };
@@ -157,6 +169,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Expected a named service runner".into());
     }
     let tools = Tools::from_env();
+    #[cfg(feature = "workspace")]
+    let tools = if let Some(dir) = env::var_os("CELLS_PROJECT_DIR") {
+        if me["file_transfer"] != "chunks-v1" {
+            return Err("Project jobs require a controller with chunks-v1 file transfer".into());
+        }
+        let project = project::Project::load(PathBuf::from(dir), &principal)?;
+        Tools {
+            project: Some(project),
+            ..tools
+        }
+    } else {
+        tools
+    };
+    #[cfg(feature = "workspace")]
+    let armed = tools.project.clone();
     let tool_router = tools.router();
     let server = Cells {
         controller: controller.into(),
@@ -167,7 +194,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (rx, tx) = stdio_pipes();
     let transport = AsyncRwTransport::new(rx, tx).with_max_line_length(65536);
-    server.serve(transport).await?.waiting().await?;
+    let result = server.serve(transport).await?.waiting().await;
+    // EOF can drop a request handler while its guest is still running.
+    #[cfg(feature = "workspace")]
+    if let Some(project) = armed {
+        project.drain().await;
+    }
+    result?;
     Ok(())
 }
 
@@ -230,6 +263,7 @@ mod tests {
                 let cfg = Tools {
                     probe_dir: probe.then(|| "/probe".into()),
                     workspace_dir: workspace.then(|| "/workspace".into()),
+                    project: None,
                 };
                 let tools = cfg.router().list_all();
                 let has = |name: &str| tools.iter().any(|tool| tool.name == name);

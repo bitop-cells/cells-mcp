@@ -10,7 +10,7 @@ use std::{
 pub(super) struct Keys {
     run: String,
     pub exec: String,
-    delete: String,
+    pub delete: String,
 }
 
 pub(super) fn key() -> io::Result<String> {
@@ -20,27 +20,39 @@ pub(super) fn key() -> io::Result<String> {
 }
 
 pub(super) fn persist(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    // Publish fully synced bytes without replacing an existing claim or report.
+    let tmp = dir.join(format!(".pending-{}", key()?));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join(name))?;
-    file.write_all(data)?;
-    file.sync_all()?;
+        .open(&tmp)?;
+    let result = file
+        .write_all(data)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| std::fs::hard_link(&tmp, dir.join(name)));
+    let removed = std::fs::remove_file(tmp);
+    result?;
+    removed?;
     File::open(dir)?.sync_all()
 }
 
-pub(super) fn reserve(dir: &Path, mut journal: Value) -> io::Result<Keys> {
+pub(super) fn private(dir: &Path) -> io::Result<()> {
     let meta = dir.symlink_metadata()?;
     if !dir.is_absolute() || !meta.is_dir() || meta.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(())
+}
+
+pub(super) fn reserve(dir: &Path, mut journal: Value) -> io::Result<Keys> {
+    private(dir)?;
     let keys = Keys {
         run: key()?,
         exec: key()?,
         delete: key()?,
     };
-    // create_new also fences a second MCP process or a restart after a lost reply.
+    // The exclusive hard link fences a second MCP process or a restart after a lost reply.
     journal["run"] = json!(keys.run);
     journal["exec"] = json!(keys.exec);
     journal["delete"] = json!(keys.delete);
@@ -53,15 +65,25 @@ async fn mutate(
     builder: hyper::http::request::Builder,
     key: &str,
     body: Value,
-) -> Option<Value> {
+) -> Result<Value, &'static str> {
     let req = builder
         .header("host", NAME)
         .header("idempotency-key", key)
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
-        .ok()?;
-    let reply = remote.send(req, 115).await.ok()?;
-    (reply["request_id"] == key && reply.get("error").is_none()).then_some(reply)
+        .map_err(|_| "Invalid request")?;
+    let reply = remote
+        .send(req, 120)
+        .await
+        .map_err(|status| match status.as_u16() {
+            400 | 422 => "Controller rejected request input",
+            401 | 403 => "Controller denied access",
+            429 => "Allocation quota reached",
+            _ => "Outcome unconfirmed. Reconcile the recorded request key before retrying",
+        })?;
+    (reply["request_id"] == key && reply.get("error").is_none())
+        .then_some(reply)
+        .ok_or("Unconfirmed request ID. Reconcile before retrying")
 }
 
 fn target<'a>(reply: &'a Value, name: &str) -> Option<(&'a str, u64)> {
@@ -80,20 +102,27 @@ fn target<'a>(reply: &'a Value, name: &str) -> Option<(&'a str, u64)> {
 pub(super) struct Guest<'a> {
     remote: &'a Remote,
     pub id: &'a str,
-    generation: u64,
+    pub generation: u64,
 }
 
 impl Guest<'_> {
     pub async fn exec(&self, key: &str, command: &str) -> Result<Value, String> {
+        self.operation(key, "exec", json!({"command":command}))
+            .await
+    }
+
+    pub async fn operation(&self, key: &str, verb: &str, mut body: Value) -> Result<Value, String> {
+        body["generation"] = json!(self.generation);
         let reply = mutate(
             self.remote,
-            Request::post(format!("/v1/cells/{}/exec", self.id)),
+            Request::post(format!("/v1/cells/{}/{verb}", self.id)),
             key,
-            json!({"generation":self.generation,"command":command}),
+            body,
         )
-        .await
-        .filter(|r| r["id"] == self.id);
-        reply.ok_or_else(|| "Guest command unconfirmed".into())
+        .await?;
+        (reply["id"] == self.id)
+            .then_some(reply)
+            .ok_or_else(|| "Guest command unconfirmed".into())
     }
 }
 
@@ -102,21 +131,44 @@ pub(super) async fn with_cell<T>(
     keys: &Keys,
     task: impl AsyncFnOnce(Guest<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let name = format!("probe-{}", &keys.run[..12]);
+    with_spec(
+        remote,
+        keys,
+        &Preview {
+            class: cells_core::preview::Class::Nano,
+            image: cells_core::preview::Image::Busybox,
+            ttl: 180,
+        },
+        task,
+    )
+    .await
+}
+
+pub(super) async fn with_spec<T>(
+    remote: &Remote,
+    keys: &Keys,
+    request: &Preview,
+    task: impl AsyncFnOnce(Guest<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let launch = request.launch().map_err(str::to_owned)?;
+    let name = format!("job-{}", &keys.run[..12]);
     let spec = json!({
-        "name": name, "class": "nano", "network": "none", "image": "busybox",
-        "ttl": 180, "trust": "private", "start": true
+        "name":name,"class":request.class,"network":"none","image":launch.image,
+        "ttl":request.ttl,"trust":"private","start":true
     });
-    let created = mutate(remote, Request::post("/v1/cells"), &keys.run, spec).await;
-    let (id, generation) = created
-        .as_ref()
-        .and_then(|r| target(r, &name))
+    let r = mutate(remote, Request::post("/v1/cells"), &keys.run, spec).await?;
+    let (id, generation) = target(&r, &name)
         .ok_or("Launch unconfirmed. Reconcile the recorded run key before any further work.")?;
     let path = format!("/v1/cells/{id}");
     // From here every result, including a timeout or malformed output, goes through deletion.
-    let result = if created.as_ref().is_some_and(|r| {
-        r["state"] == "running" && r["network"] == "none" && r["image"] == "busybox"
-    }) {
+    let result = if r["state"] == "running"
+        && r["network"] == "none"
+        && r["image"] == launch.image
+        && r["vcpu"] == launch.resources.vcpu
+        && r["memory_mib"] == launch.resources.memory_mib
+        && r["disk_mib"] == launch.resources.scratch_gib * 1024
+        && r["max_run_seconds"] == request.ttl
+    {
         task(Guest {
             remote,
             id,
@@ -133,7 +185,7 @@ pub(super) async fn with_cell<T>(
         json!({"generation":generation}),
     )
     .await;
-    if !removed.is_some_and(|r| {
+    if !removed.is_ok_and(|r| {
         r["id"] == id
             && r["state"] == "deleted"
             && r["disk_removed"] == true
