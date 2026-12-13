@@ -46,8 +46,15 @@ impl Active {
         Ok(())
     }
 
-    pub(super) async fn progress(&self, id: &str, step: &str) {
-        let body = json!({"claim_id":self.claim_id,"step":step});
+    pub(super) async fn progress(
+        &self,
+        id: &str,
+        step: &str,
+        index: usize,
+        probe: u32,
+        log: &str,
+    ) -> bool {
+        let body = json!({"claim_id":self.claim_id,"step":step,"sample":{"index":index,"probe":probe,"log":log}});
         let req = post(&format!("/v1/tasks/{id}/progress"), &body, None);
         // Best effort only. A lost progress event cannot repeat a step.
         if !self
@@ -56,8 +63,12 @@ impl Active {
             .await
             .is_ok_and(|r| r["ok"] == true)
         {
-            eprintln!("Progress not confirmed for task {id}");
+            if probe == 0 {
+                eprintln!("Progress not confirmed for task {id}");
+            }
+            return false;
         }
+        true
     }
 }
 

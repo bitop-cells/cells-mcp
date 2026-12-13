@@ -111,6 +111,7 @@ pub(super) async fn run(
     script: &str,
     key: &str,
     budget: Option<Budget>,
+    progress: Option<(&worker::Active, &str, bool)>,
 ) -> (Step, Option<&'static str>) {
     let mut step = Step {
         script: script.into(),
@@ -133,9 +134,14 @@ pub(super) async fn run(
         }
         return (step, Some(FAILED));
     };
-    let error = observe(&mut step, index, key, budget, |id, cmd| async move {
-        guest.operation(&id, "exec", json!({"command":cmd})).await
-    })
+    let error = observe(
+        &mut step,
+        index,
+        key,
+        budget,
+        progress,
+        |id, cmd| async move { guest.operation(&id, "exec", json!({"command":cmd})).await },
+    )
     .await
     .err();
     (step, error)
@@ -146,12 +152,18 @@ async fn observe<F: Future<Output = Result<Value, job::OperationError>> + Send>(
     index: usize,
     key: &str,
     budget: Budget,
+    progress: Option<(&worker::Active, &str, bool)>,
     mut execute: impl FnMut(String, String) -> F,
 ) -> Result<(), &'static str> {
     let deadline = (Instant::now() + budget.step).min(budget.stop);
     let mut request = key.to_owned();
     let mut poll = 0;
     let mut retry = false;
+    // Retry a lost step announcement on the first sample, even for a silent
+    // script. An older step's log must not be presented as current output.
+    let mut published = progress
+        .filter(|(_, _, announced)| *announced)
+        .map(|_| String::new());
     loop {
         let now = Instant::now();
         if now >= deadline || (poll == 0 && deadline.saturating_duration_since(now) < PROBE_MARGIN)
@@ -186,6 +198,20 @@ async fn observe<F: Future<Output = Result<Value, job::OperationError>> + Send>(
             tokio::time::sleep_until(deadline).await;
             return Err(EXPIRED);
         };
+        // Publish only changed output using the existing space between probes.
+        // Progress is a replaceable controller sample, never a guest command.
+        if let Some((active, task, _)) = progress
+            && !retry
+            && published.as_ref() != Some(&step.log)
+            && tokio::time::timeout_at(
+                next,
+                active.progress(task, &step.script, index, poll, &step.log),
+            )
+            .await
+            .is_ok_and(|ok| ok)
+        {
+            published = Some(step.log.clone());
+        }
         tokio::time::sleep_until(next).await;
     }
 }
@@ -206,7 +232,7 @@ mod tests {
     async fn lost_start_is_never_retried_and_late_replies_drain() {
         let mut count = 0;
         let budget = Budget::new(120, Duration::from_secs(1));
-        let result = observe(&mut sample(), 0, "key", budget, |_, _| {
+        let result = observe(&mut sample(), 0, "key", budget, None, |_, _| {
             count += 1;
             std::future::ready(Err(job::OperationError::Unavailable))
         })
@@ -214,7 +240,7 @@ mod tests {
         assert_eq!((count, result), (1, Err(FAILED)));
         let completed = std::sync::atomic::AtomicBool::new(false);
         let mut step = sample();
-        let result = observe(&mut step, 0, "key", budget, |_, _| async {
+        let result = observe(&mut step, 0, "key", budget, None, |_, _| async {
             tokio::time::sleep(Duration::from_millis(1050)).await;
             completed.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(json!({"exit_code":0,"output":"exit 0\n"}))
@@ -234,6 +260,7 @@ mod tests {
             0,
             "key",
             Budget::new(120, Duration::from_secs(10)),
+            None,
             |key, cmd| {
                 assert!(keys.insert(key));
                 assert_eq!(cmd.contains("sh -e"), keys.len() == 1);

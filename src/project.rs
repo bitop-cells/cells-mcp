@@ -339,10 +339,13 @@ impl Project {
             return Err("Project extraction failed".into());
         }
         for (index, (script, key)) in m.steps.iter().zip(&plan.steps).enumerate() {
-            if let Some(active) = claim {
-                active.progress(&report.task_id, script).await;
-            }
-            let (step, error) = steps::run(guest, index, script, key, plan.budget).await;
+            let progress = if let Some(active) = claim {
+                let announced = active.progress(&report.task_id, script, index, 0, "").await;
+                Some((active, report.task_id.as_str(), announced))
+            } else {
+                None
+            };
+            let (step, error) = steps::run(guest, index, script, key, plan.budget, progress).await;
             let code = step.exit_code;
             report.steps.push(step);
             if let Some(reason) = error {
