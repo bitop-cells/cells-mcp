@@ -238,7 +238,7 @@ impl Cells {
 #[tool_router(router=process_tools,vis="pub(crate)")]
 impl Cells {
     #[tool(
-        description = "Start a background command on Ubuntu, or omit command for a persistent Bash shell. Use a fresh process_id in the command ID namespace. Reconnect with read_process. Never replay an uncertain launch."
+        description = "Keep the main command in the foreground of this Ubuntu job. Its process group ends when it exits. Omit command for a persistent Bash shell. Use a fresh process_id in the command ID namespace. Reconnect with read_process. Never replay an uncertain launch."
     )]
     async fn start_process(
         &self,
@@ -318,7 +318,7 @@ exit 1"#
     }
 
     #[tool(
-        description = "Request termination of a guest process group. Use a fresh command_id and read_process to check the result. End detached descendants separately before stopping the Cell.",
+        description = "Request termination of a guest process group with a one-second grace period. Use a fresh command_id and read_process to check the result. End detached descendants separately before stopping the Cell.",
         annotations(destructive_hint = true)
     )]
     async fn stop_process(

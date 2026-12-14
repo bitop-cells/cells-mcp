@@ -56,6 +56,13 @@ VM. Use only trusted agents within one runner. Bash jobs and shell state
 survive a launcher disconnect on Ubuntu, never a reboot. A graceful stop asks managed jobs to exit first.
 End detached jobs separately if the guest remains busy. The ten-second foreground command limit remains.
 
+Keep the main job in the foreground. When it exits the supervisor ends
+its group. A stop request allows one second before forced termination.
+Shut down databases with their own tools first. Avoid concurrent writers
+across launchers during a halt. A job starting between the guest check and
+halt can leave the disk retained with guest helpers unavailable. Check
+status and keep the disk until you can confirm deletion is appropriate.
+
 Run `python3 -I -B tools/cell_tree.py pack --git SOURCE OUT.tar.gz`
 to prepare a clean trusted Git checkout locally. Inspect the selected files
 for secrets first. Omit `--git` for a directory without Git metadata.

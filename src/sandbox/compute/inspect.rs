@@ -8,7 +8,8 @@ grep -c '^processor' /proc/cpuinfo
 awk '/^MemTotal:/ {print $2} /^MemAvailable:/ {print $2}' /proc/meminfo
 df -Pk /work | awk 'END {print $2; print $4}'
 for p in /proc/[0-9]*/comm; do
-    read -r name < "$p" 2>/dev/null || continue
+    [ "${p%/comm}/root" -ef / ] || continue
+    read -r name 2>/dev/null < "$p" || continue
     pid=${p%/comm}
     printf '%s %.32s\n' "${pid##*/}" "$name"
 done | head -24"#;
