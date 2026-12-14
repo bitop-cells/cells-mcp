@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+sandbox = ["workspace"]
 probe = ["dep:getrandom", "dep:schemars", "dep:serde"]
 workspace = ["dep:rustix", "tokio/signal", "tokio/net", "tokio/io-util", "dep:getrandom", "dep:schemars", "dep:serde", "dep:base64", "dep:sha2"]
 

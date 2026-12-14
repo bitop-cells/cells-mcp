@@ -9,7 +9,7 @@ use std::io;
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
 const BLOCK: usize = 49152;
 
-pub(super) fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {

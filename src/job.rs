@@ -78,7 +78,7 @@ impl From<OperationError> for String {
     }
 }
 
-async fn mutate(
+pub(super) async fn mutate(
     remote: &Remote,
     builder: hyper::http::request::Builder,
     key: &str,
@@ -108,21 +108,24 @@ async fn mutate(
         ))
 }
 
-fn target<'a>(reply: &'a Value, name: &str) -> Option<(&'a str, u64)> {
+pub(super) fn target<'a>(reply: &'a Value, name: &str) -> Option<(&'a str, u64)> {
     let id = reply["id"].as_str()?;
-    let hex = id.strip_prefix("c-")?;
+
     let generation = reply["generation"].as_u64()?;
-    (reply["name"] == name
-        && generation > 0
-        && hex.len() == 32
-        && hex
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
-    .then_some((id, generation))
+    (reply["name"] == name && generation > 0 && valid_id(id)).then_some((id, generation))
+}
+
+pub(super) fn valid_id(id: &str) -> bool {
+    id.strip_prefix("c-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
 }
 
 pub(super) struct Guest<'a> {
-    remote: &'a Remote,
+    pub(super) remote: &'a Remote,
     pub id: &'a str,
     pub generation: u64,
 }

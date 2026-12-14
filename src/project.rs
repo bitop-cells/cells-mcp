@@ -19,7 +19,8 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use transfer::{LIMIT, hash};
+use transfer::LIMIT;
+pub(super) use transfer::hash;
 
 const LEASE_LIMIT: u32 = 3600;
 pub(super) const EXTENDED_LEASE: u32 = 7200;
@@ -201,7 +202,7 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn basename(s: &str) -> bool {
+pub(super) fn basename(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.as_bytes()[0].is_ascii_alphanumeric()

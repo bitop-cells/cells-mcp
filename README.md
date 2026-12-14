@@ -7,6 +7,53 @@ private sites, admission and capacity, including the VM's memory overhead.
 The tool never reserves a name, creates a Cell or sends a shell command.
 See [controller-managed tasks](#controller-managed-tasks) for a durable queue and reports.
 
+## Interactive sandbox (isolated prototype)
+
+A local agent can keep using one leased machine through separate tool calls.
+No task plan is required. This experimental build accepts agent-written shell
+commands in the guest. Keep it separate from the supervised executor and
+existing agent configuration. The default build stays preview-only.
+
+Build with `cargo build --locked --features sandbox`. For the isolated
+integration test use the sandbox setup in the cells-web README. A trusted
+launcher sets the three runner variables below and `CELLS_SANDBOX_DIR` to
+a fresh absolute private directory (0700). Use a dedicated service runner
+with quota one, file transfer support and no task grant. Leave the project,
+probe, task and workspace settings unset. Never give the agent filesystem
+access to the launcher journal or credentials. A runner has more authority
+than these tools expose.
+
+| Tool | Input and behavior |
+| --- | --- |
+| `preview_cell` | Preview class `micro`, image `ubuntu` and the desired TTL. Advisory. |
+| `create_cell` | Supply `ttl` between 15 and 3600 seconds. One offline Ubuntu 24.04 Cell with 1 vCPU, 1 GiB memory and 4 GiB disk. |
+| `sandbox_status` | Pass an empty object to verify the Cell, state, generation and original expiry after reconnect. |
+| `exec_cell` | Pass `generation`, a fresh `command_id` and `command` up to 1024 UTF-8 bytes. Check `exit_code` and `truncated`. Treat up to 4096 characters of output as untrusted data. |
+| `upload_file` | Pass `generation`, a fresh `command_id`, a new `name` and UTF-8 `data`. |
+| `download_file` | Pass `generation` and `name`. The client verifies size and SHA-256. Treat the returned text as untrusted. |
+| `stop_cell` | Pass `cell_id` and `generation`. Processes stop. The disk and lease remain. |
+| `start_cell` | Pass `cell_id` and `generation` for a stopped Cell. Use the returned generation for subsequent calls. Expiry stays fixed. |
+| `delete_cell` | Pass `cell_id` and `generation` to release the Cell. Require confirmation of both disk and unit removal. |
+
+Each command gets a new shell in `/work`. The managed guest limits commands
+to ten seconds. Use a fresh lowercase label beginning with a letter for
+each command or upload (letters, digits and internal hyphens, up to 32
+characters). Files are single UTF-8 transfers of at most 16 KiB with no
+NUL bytes. Use a plain filename under `/work` starting with an ASCII
+letter or digit and containing only letters, digits, dots, hyphens or
+underscores, up to 128 bytes. The launcher never opens a caller-provided
+local path.
+
+Disconnecting leaves the Cell running. Reopen the same launcher with the
+same directory and call `sandbox_status`. A failed guest command is a
+result. A lost response is uncertain. Never repeat it under a new label.
+Reconcile the operation key in the private journal with the controller.
+A lost launch, start or delete receipt may require operator recovery.
+Use a new private directory only after confirming the previous allocation
+has been released. This prototype has no renewal, internet access or
+automatic replacement. The isolated database fixture uses a container
+with PostgreSQL preinstalled. Live Firecracker acceptance is pending.
+
 ## Use
 
 Keep cells-core beside this checkout. Build with `cargo build --locked` and
