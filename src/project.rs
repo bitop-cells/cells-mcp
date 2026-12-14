@@ -23,6 +23,8 @@ use transfer::{LIMIT, hash};
 
 const LEASE_LIMIT: u32 = 3600;
 pub(super) const EXTENDED_LEASE: u32 = 7200;
+pub(super) const MIN_SERVICE_PORT: u16 = 1024;
+pub(super) const MAX_SERVICE_PORT: u16 = 65535;
 
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,8 +36,9 @@ pub(super) struct Manifest {
     runner: String,
     steps: Vec<String>,
     artifacts: Vec<String>,
-    /// Optional task-only private HTTP service. Only a single GET / on 8080 is supported.
+    /// Optional task-only private HTTP service. Only a single GET / on the approved nonprivileged port (1024–65535) is supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_SERVICE_PORT, max = MAX_SERVICE_PORT))]
     pub(super) service_port: Option<u16>,
     /// Optional approved lease ceiling. Only 7200 on an offline controller-managed task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +56,13 @@ impl Manifest {
         self.max_lease_seconds.unwrap_or(LEASE_LIMIT)
     }
 
+    /// The one reviewed private service port, bound by the plan digest.
+    /// Privileged ports are never accepted as a service.
+    pub(super) fn service_port(&self) -> Option<u16> {
+        self.service_port
+            .filter(|port| (MIN_SERVICE_PORT..=MAX_SERVICE_PORT).contains(port))
+    }
+
     pub(super) fn extended(&self) -> bool {
         self.max_lease_seconds.is_some()
     }
@@ -60,7 +70,7 @@ impl Manifest {
     fn valid(&self) -> bool {
         matches!(
             (self.service_port, self.max_lease_seconds),
-            (None | Some(8080), None) | (None, Some(EXTENDED_LEASE))
+            (None | Some(MIN_SERVICE_PORT..=MAX_SERVICE_PORT), None) | (None, Some(EXTENDED_LEASE))
         ) && label(&self.runner)
             && self.runner != "operator"
             && hex(&self.sha256, 64)
@@ -339,11 +349,13 @@ impl Project {
         })
     }
 
-    // Only a controller claim can use an extended plan. The local tool
-    // refuses one outright and otherwise keeps the ordinary limit.
+    // Only a controller claim can use a service or extended plan. The local tool
+    // refuses both outright and otherwise keeps the ordinary limit.
     fn validate(&self, input: &Run, managed: bool) -> Result<PathBuf, String> {
-        if !managed && self.manifest.extended() {
-            return Err("Extended-lease plans require a controller task worker".into());
+        if !managed && (self.manifest.service_port.is_some() || self.manifest.extended()) {
+            return Err(
+                "Private service and extended-lease plans require a controller task worker".into(),
+            );
         }
         let limit = if managed {
             self.manifest.lease_limit()
@@ -352,6 +364,21 @@ impl Project {
         };
         input.validate(&self.digest(), limit)?;
         self.task(&input.task_id)
+    }
+
+    fn private_service(&self, cooperative_claim: bool) -> Result<bool, String> {
+        if self.manifest.service_port.is_none() {
+            return Ok(false);
+        }
+        if !self.manifest.valid() || self.manifest.service_port().is_none() {
+            return Err("Invalid private service configuration".into());
+        }
+        if !cooperative_claim {
+            return Err(
+                "Private service plans require a cooperative controller task worker".into(),
+            );
+        }
+        Ok(true)
     }
 
     pub(super) async fn drain(&self) {
@@ -561,6 +588,7 @@ impl Project {
         claim: Option<&worker::Active>,
     ) -> Result<Json<Report>, String> {
         let dir = self.validate(&input, claim.is_some())?;
+        let service = self.private_service(claim.is_some_and(worker::Active::cooperative))?;
         let project = self.clone();
         let claim_id = claim.map(|c| c.claim_id.clone());
         let (plan, input) = tokio::task::spawn_blocking(move || {
@@ -578,7 +606,7 @@ impl Project {
             &remote,
             &plan.keys,
             &input.resources,
-            claim.is_some() && self.manifest.service_port == Some(8080),
+            service,
             async |guest| self.work(guest, &plan, &input.task_id, claim).await,
         )
         .await;

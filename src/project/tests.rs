@@ -109,11 +109,13 @@ fn extended_lease_is_an_exact_opt_in_for_managed_tasks() {
         format!("{},\"max_lease_seconds\":7200}}", &fixed[..fixed.len() - 1])
     );
     assert_ne!(long.digest(), legacy.digest());
-    let mut both = long.clone();
-    both.service_port = Some(8080);
-    assert!(!both.valid());
-    let both = serde_json::to_string(&both).unwrap();
-    assert!(both.find("service_port").unwrap() < both.find("max_lease_seconds").unwrap());
+    for port in [1024, 3000, 8080, 65535] {
+        let mut both = long.clone();
+        both.service_port = Some(port);
+        assert!(!both.valid(), "{port}");
+        let both = serde_json::to_string(&both).unwrap();
+        assert!(both.find("service_port").unwrap() < both.find("max_lease_seconds").unwrap());
+    }
     for bad in [0, 3600, 3601, 7199, 7201, 86400] {
         long.max_lease_seconds = Some(bad);
         assert!(!long.valid(), "{bad}");
@@ -147,6 +149,83 @@ fn extended_lease_is_an_exact_opt_in_for_managed_tasks() {
     input.plan_sha256 = legacy.digest();
     input.resources.ttl = 300;
     assert!(project.validate(&input, true).is_err());
+}
+
+#[test]
+fn private_service_port_is_an_exact_nonprivileged_opt_in() {
+    let f = Fixture::new();
+    let legacy = f.project();
+    let fixed = format!(
+        r#"{{"revision":"{}","sha256":"{}","runner":"builder","steps":["first.sh","second.sh"],"artifacts":["result.txt"]}}"#,
+        "1".repeat(40),
+        hash(b"source")
+    );
+    assert_eq!(serde_json::to_string(&legacy.manifest).unwrap(), fixed);
+    assert_eq!(legacy.manifest.service_port(), None);
+    assert_eq!(legacy.private_service(false), Ok(false));
+    assert_eq!(legacy.private_service(true), Ok(false));
+
+    let write = |value: Value| {
+        fs::remove_file(f.0.join("project.json")).unwrap();
+        let mut plan: Value = serde_json::from_str(&fixed).unwrap();
+        plan["service_port"] = value;
+        job::persist(&f.0, "project.json", plan.to_string().as_bytes()).unwrap();
+        Project::load(f.0.clone(), "builder")
+    };
+
+    for bad in [
+        json!(0),
+        json!(1),
+        json!(80),
+        json!(443),
+        json!(1023),
+        json!(65536),
+        json!(-1),
+        json!("8080"),
+        json!(8080.0),
+        json!([8080]),
+    ] {
+        assert!(write(bad.clone()).is_err(), "{bad}");
+    }
+
+    let mut digests = BTreeSet::from([legacy.digest()]);
+    for port in [1024u16, 3000, 8080, 65535] {
+        let project = write(json!(port)).unwrap();
+        let expected_json = format!("{},\"service_port\":{port}}}", &fixed[..fixed.len() - 1]);
+        assert_eq!(
+            serde_json::to_string(&project.manifest).unwrap(),
+            expected_json
+        );
+        assert_eq!(project.digest(), hash(expected_json.as_bytes()));
+        assert!(digests.insert(project.digest()), "duplicate digest {port}");
+        assert_eq!(project.manifest.service_port(), Some(port));
+        assert_eq!(json!(project.info())["service_port"], port);
+
+        // Only controller-managed cooperative tasks can launch a private service.
+        assert!(project.private_service(false).is_err());
+        assert_eq!(project.private_service(true), Ok(true));
+
+        let mut input = request(&project);
+        assert!(project.validate(&input, false).is_err());
+        assert!(project.validate(&input, true).is_ok());
+        input.resources.ttl = 3600;
+        assert!(project.validate(&input, true).is_ok());
+        input.resources.ttl = 3601;
+        assert!(project.validate(&input, true).is_err());
+
+        // A tampered privileged or mutually-exclusive manifest never opens private networking.
+        let mut tampered = project.clone();
+        tampered.manifest.service_port = Some(80);
+        assert_eq!(tampered.manifest.service_port(), None);
+        assert!(tampered.private_service(true).is_err());
+        tampered.manifest.service_port = Some(port);
+        tampered.manifest.max_lease_seconds = Some(7200);
+        assert!(tampered.private_service(true).is_err());
+    }
+
+    let schema = json!(schemars::schema_for!(Info));
+    assert_eq!(schema["properties"]["service_port"]["minimum"], 1024);
+    assert_eq!(schema["properties"]["service_port"]["maximum"], 65535);
 }
 
 #[test]

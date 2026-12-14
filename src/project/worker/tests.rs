@@ -330,3 +330,28 @@ async fn expired_extended_grant_can_settle_a_saved_claim_but_cannot_claim_again(
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn service_claims_require_cooperative_cancel_and_keep_claim_format() {
+    let f = Fixture::new();
+    for port in [1024, 3000, 8080, 65535] {
+        let mut project = f.project();
+        project.manifest.service_port = Some(port);
+        let digest = project.digest();
+        let cooperative = json!({"task_worker":true,"cooperative_cancel":true});
+        let body = recover_and_prepare(&project, &cooperative, |_| async { panic!("no pending") })
+            .await
+            .unwrap();
+        assert_eq!(body, json!({"plan_sha256":digest,"cooperative":true}));
+        for me in [
+            json!({"task_worker":true}),
+            json!({"task_worker":true,"cooperative_cancel":false}),
+        ] {
+            assert!(
+                recover_and_prepare(&project, &me, |_| async { panic!("no pending") })
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}

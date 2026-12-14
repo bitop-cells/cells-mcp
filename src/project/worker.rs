@@ -37,6 +37,10 @@ pub(super) struct Active {
 }
 
 impl Active {
+    pub(super) fn cooperative(&self) -> bool {
+        self.cooperative
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -316,6 +320,11 @@ async fn recover_and_prepare<F: Future<Output = io::Result<()>>>(
 ) -> io::Result<Value> {
     if let Some(pending) = Pending::restore(project)? {
         finish(pending).await?;
+    }
+    if project.manifest.service_port.is_some() && me["cooperative_cancel"] != true {
+        return Err(io::Error::other(
+            "Service plans require cooperative cancellation",
+        ));
     }
     if project.manifest.extended() && !extended_lease(me) {
         return Err(io::Error::other(

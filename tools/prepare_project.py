@@ -146,7 +146,10 @@ def prepare(
         artifacts=artifact,
     )
     if service_port is not None:
-        check(service_port == 8080, "Only a private HTTP service on 8080 is supported")
+        check(
+            type(service_port) is int and 1024 <= service_port <= 65535,
+            "Service port must be an integer from 1024 to 65535",
+        )
         manifest["service_port"] = service_port
     # Appended last and omitted when absent, so earlier plan digests are unchanged.
     if max_lease_seconds is not None:
@@ -169,7 +172,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("repo", "revision", "runner"):
         parser.add_argument("--" + key, required=True)
-    parser.add_argument("--service-port", type=int, choices=[8080])
+    parser.add_argument("--service-port", type=int, metavar="PORT")
     parser.add_argument("--max-lease-seconds", type=int, choices=[7200])
     parser.add_argument("--out", required=True, type=Path)
     for key in ("include", "step", "artifact"):
