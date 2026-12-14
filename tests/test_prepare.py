@@ -41,7 +41,7 @@ class Snapshot(unittest.TestCase):
         (self.repo / "src/main").write_text("edited")
         (self.repo / "src/new").write_text("untracked")
 
-    def pack(self, out, selected="src"):
+    def pack(self, out, selected="src", **options):
         return prepare(
             self.repo,
             "HEAD",
@@ -50,6 +50,7 @@ class Snapshot(unittest.TestCase):
             [selected],
             ["test.sh"],
             ["report.txt"],
+            **options,
         )
 
     def test_pinned_regular_files_only(self):
@@ -65,3 +66,11 @@ class Snapshot(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.pack("bad", path)
             self.assertFalse((self.root / "bad").exists())
+
+    def test_private_service_opt_in(self):
+        regular = self.pack("offline")
+        self.assertNotIn("service_port", regular)
+        self.assertEqual(self.pack("web", service_port=8080), dict(regular, service_port=8080))
+        with self.assertRaises(ValueError):
+            self.pack("invalid", service_port=8081)
+        self.assertFalse((self.root / "invalid").exists())

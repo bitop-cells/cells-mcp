@@ -31,6 +31,9 @@ pub(super) struct Manifest {
     runner: String,
     steps: Vec<String>,
     artifacts: Vec<String>,
+    /// Optional task-only private HTTP service. Only a single GET / on 8080 is supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) service_port: Option<u16>,
 }
 
 impl Manifest {
@@ -39,7 +42,8 @@ impl Manifest {
     }
 
     fn valid(&self) -> bool {
-        label(&self.runner)
+        matches!(self.service_port, None | Some(8080))
+            && label(&self.runner)
             && self.runner != "operator"
             && hex(&self.sha256, 64)
             && (hex(&self.revision, 40) || hex(&self.revision, 64))
@@ -75,7 +79,7 @@ pub(super) struct Project {
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct Info {
     #[serde(flatten)]
-    manifest: Manifest,
+    pub(super) manifest: Manifest,
     plan_sha256: String,
 }
 
@@ -540,9 +544,13 @@ impl Project {
         if let Some(active) = claim {
             active.journal(&input.task_id, &plan.keys).await?;
         }
-        let result = job::with_spec(&remote, &plan.keys, &input.resources, async |guest| {
-            self.work(guest, &plan, &input.task_id, claim).await
-        })
+        let result = job::with_spec(
+            &remote,
+            &plan.keys,
+            &input.resources,
+            claim.is_some() && self.manifest.service_port == Some(8080),
+            async |guest| self.work(guest, &plan, &input.task_id, claim).await,
+        )
         .await;
         let mut report = match result {
             Ok(report) => report,

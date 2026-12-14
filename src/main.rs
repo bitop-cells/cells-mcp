@@ -228,13 +228,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if me["task_worker"] != true || me["file_transfer"] != "chunks-v1" {
             return Err("Authenticated runner does not support task execution".into());
         }
-        return project::worker::run(
-            controller,
-            project::Project::configured(&principal)?,
-            shutdown,
-            me["cooperative_cancel"] == true,
-        )
-        .await;
+        let project = project::Project::configured(&principal)?;
+        let cooperative = me["cooperative_cancel"] == true;
+        if project.info().manifest.service_port.is_some() && !cooperative {
+            return Err("Service plans require cooperative cancellation".into());
+        }
+        return project::worker::run(controller, project, shutdown, cooperative).await;
     }
     debug_assert_eq!(launch, Mode::Local);
     let tools = Tools::from_env();
@@ -244,6 +243,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Project jobs require a controller with chunks-v1 file transfer".into());
         }
         let project = project::Project::load(PathBuf::from(dir), &principal)?;
+        if project.info().manifest.service_port.is_some() {
+            return Err("Private service plans require a controller task worker".into());
+        }
         Tools {
             project: Some(project),
             ..tools

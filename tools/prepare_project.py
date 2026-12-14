@@ -105,7 +105,7 @@ def archive(repo, revision, selected, steps, *, app=None):
     return commit, stream.getvalue()
 
 
-def prepare(repo, revision, runner, out, include, step, artifact, *, app=None):
+def prepare(repo, revision, runner, out, include, step, artifact, *, app=None, service_port=None):
     check(
         runner != "operator" and re.fullmatch(r"[a-z][a-z0-9-]{0,31}(?<!-)", runner),
         "Invalid runner",
@@ -133,6 +133,9 @@ def prepare(repo, revision, runner, out, include, step, artifact, *, app=None):
         steps=step,
         artifacts=artifact,
     )
+    if service_port is not None:
+        check(service_port == 8080, "Only a private HTTP service on 8080 is supported")
+        manifest["service_port"] = service_port
     out.mkdir(mode=0o700)
     for name, data in [
         ("source.tar.gz", source),
@@ -149,6 +152,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("repo", "revision", "runner"):
         parser.add_argument("--" + key, required=True)
+    parser.add_argument("--service-port", type=int, choices=[8080])
     parser.add_argument("--out", required=True, type=Path)
     for key in ("include", "step", "artifact"):
         parser.add_argument("--" + key, required=True, action="append")

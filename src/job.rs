@@ -167,6 +167,7 @@ pub(super) async fn with_cell<T>(
             image: cells_core::preview::Image::Busybox,
             ttl: 180,
         },
+        false,
         task,
     )
     .await
@@ -176,12 +177,14 @@ pub(super) async fn with_spec<T>(
     remote: &Remote,
     keys: &Keys,
     request: &Preview,
+    service: bool,
     task: impl AsyncFnOnce(Guest<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let launch = request.launch().map_err(str::to_owned)?;
     let name = format!("job-{}", &keys.run[..12]);
+    let network = if service { "private" } else { "none" };
     let spec = json!({
-        "name":name,"class":request.class,"network":"none","image":launch.image,
+        "name":name,"class":request.class,"network":network,"image":launch.image,
         "ttl":request.ttl,"trust":"private","start":true
     });
     let r = mutate(remote, Request::post("/v1/cells"), &keys.run, spec).await?;
@@ -190,7 +193,8 @@ pub(super) async fn with_spec<T>(
     let path = format!("/v1/cells/{id}");
     // From here every result, including a timeout or malformed output, goes through deletion.
     let result = if r["state"] == "running"
-        && r["network"] == "none"
+        && r["network"] == network
+        && (!service || generation == 1)
         && r["image"] == launch.image
         && r["vcpu"] == launch.resources.vcpu
         && r["memory_mib"] == launch.resources.memory_mib
