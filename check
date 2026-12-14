@@ -15,6 +15,7 @@ if [[ ${1:-full} == fast ]]; then
 fi
 python3 -B deploy/test_executor_release.py
 python3 -B deploy/test_planner_release.py
+python3 -B deploy/test_sync_release.py
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --quiet --all-features

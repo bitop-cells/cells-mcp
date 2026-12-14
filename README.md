@@ -184,6 +184,58 @@ bytes against the original digest and use
 `python3 -I -B tools/cell_tree.py unpack ARCHIVE.tar.gz NEW_DIRECTORY`
 for guest results. The helper never synchronizes the host automatically.
 
+### Follow local edits in a running Cell
+
+Run the RC33 sync client yourself on macOS or Linux with Python 3.9 or
+later. Keep the four existing compute settings in your environment and
+point `--mcp` at the trusted multi-Cell launcher. The command uses
+`sandbox_status`, `upload_chunk` and `exec_cell`. It adds no MCP tools or
+agent access to the host filesystem.
+
+Choose the current generation of a running Ubuntu Cell. Review each file
+for secrets, including uncommitted edits. This example uses a fictional ID.
+
+```sh
+python3 -I -B tools/cell_sync.py \
+  --mcp /absolute/path/to/cells-mcp --root /absolute/project \
+  --file src/main.py --file README.md \
+  --cell-id c-0123456789abcdef0123456789abcdef --generation 1 --seconds 120
+```
+
+Use 1–64 exact relative paths below a real absolute directory, separate
+from the runner credentials and launcher journal. Hidden paths, likely
+secret names, links and special files are refused. Content scanning cannot
+identify embedded secrets. Each initial or changed selection is archived,
+sent in 48 KiB chunks and verified in a new private guest directory.
+The command prints a JSON line with the published path, for example
+`/work/sync-0123456789abcdef-0001`. Use the new path for the next build.
+Keep build output elsewhere. This copies bytes only, with no executable
+bits, deletions or reverse sync.
+
+The command polls once per second in the foreground for 5–300 seconds
+within the lease. Changed files must match on two scans 150 ms apart.
+No new publication starts with less than two seconds left. A slow
+transfer can still be interrupted. Allow 8 MiB each for contents and the
+archive, 32 MiB total uncompressed across versions, 32 versions and 256
+mutating calls. Ctrl-C stops further writes. A missing source, an edit
+to the previous guest copy detected before publication, a failed identity
+or generation check, or an uncertain write stops the session. Preserve
+the journal and inspect the guest before starting again. Archives, partial
+uploads and previous versions can remain in `/work` until cleanup.
+
+The signed release also runs as `python3 -I -B /path/to/cells-sync.pyz`
+with the same flags. From a trusted source checkout, verify the downloaded
+archive against the full expected release commit and public keys first.
+
+```sh
+python3 -B deploy/sync_release.py --mcp "$EXPECTED_COMMIT" \
+  --binary cells-sync.pyz --release cells-sync.json --verify-with "$PUBLIC_KEYS"
+```
+
+The verifier rebuilds the archive from a fixed list of committed files
+and checks both Ed25519 and ML-DSA-65 signatures. Running the helper
+requires only the standard library and your existing launcher.
+
 ## Interactive sandbox (single Cell)
 
 A local agent can keep using one leased machine through separate tool calls.
