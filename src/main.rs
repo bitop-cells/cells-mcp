@@ -149,7 +149,7 @@ impl Tools {
         #[cfg(feature = "sandbox")]
         if let Some(session) = &self.sandbox {
             if session.multi() {
-                return tools
+                let tools = tools
                     + Cells::compute_router()
                     + Cells::process_tools()
                     + Cells::binary_tools()
@@ -157,6 +157,9 @@ impl Tools {
                     + Cells::project_tools()
                     + Cells::connection_tools()
                     + Cells::stream_tools();
+                #[cfg(feature = "terminal")]
+                let tools = tools + Cells::terminal_tools();
+                return tools;
             }
             return tools + Cells::sandbox_router();
         }

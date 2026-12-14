@@ -7,6 +7,35 @@ private sites, admission and capacity, including the VM's memory overhead.
 The tool never reserves a name, creates a Cell or sends a shell command.
 See [controller-managed tasks](#controller-managed-tasks) for a durable queue and reports.
 
+## Testing interactive terminals
+
+The experimental `terminal` feature adds `terminal_cell` only in multi-Cell
+mode. The pilot launcher built with `sandbox` still exposes 24 tools.
+Use the disposable stack in cells-web with matching controller and guest
+code. A linked service runner needs a running Ubuntu Cell it owns, its
+current generation and approval for its existing network.
+
+Every call carries `cell_id`, `generation`, `terminal_id`, `request_id`
+and `action`. Generate random 32-character lowercase hex IDs. Reuse the
+terminal ID across the session. Use it as the request ID for open only.
+
+| Action | Additional inputs | Result |
+| --- | --- | --- |
+| `open` | `rows` 2–200, `cols` 10–400 | Sequence 0 |
+| `input` | Next `sequence`, `data` in standard padded base64, 1–4096 bytes | Applied sequence |
+| `resize` | Next `sequence`, `rows`, `cols` | Applied sequence |
+| `read` | `cursor` starting at 0 | Sequence, cursor, next_cursor, data and done |
+| `close` | Next `sequence` | Applied sequence |
+
+Read up to 16 KiB at a time. Treat decoded output as untrusted bytes.
+Advance to `next_cursor` only after consuming the chunk. Keep the cursor
+and terminal ID across reconnects. After a lost reply, use a fresh request
+ID to read at the last cursor. Check the applied sequence before sending
+anything else. Never replay keystrokes. The journal records IDs and the
+action without input or output. Pause between empty reads. The controller
+limits a runner to 32 exchanges per second. A PTY closes after 120 seconds
+idle or when the Cell stops. Drain output before closing.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

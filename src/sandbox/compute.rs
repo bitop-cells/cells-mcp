@@ -6,6 +6,8 @@ mod inspect;
 mod process;
 mod projects;
 mod streams;
+#[cfg(feature = "terminal")]
+mod terminal;
 use super::*;
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt};
 
@@ -343,12 +345,16 @@ impl Session {
             return Err(MISMATCH.into());
         }
         let (inventory, me) = self.inventory_with_account(remote).await?;
+        self.bind_owned(id, inventory, &me)
+    }
+
+    fn bind_owned(&self, id: &str, inventory: Inventory, me: &Value) -> Result<Session, String> {
         let item = inventory
             .cells
             .into_iter()
             .find(|row| row.id == id)
             .ok_or(MISMATCH)?;
-        let network = self.network_policy(&me);
+        let network = self.network_policy(me);
         let dir = self.dir.join(id);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => File::open(&self.dir)
@@ -751,7 +757,10 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(
+            tools.len(),
+            if cfg!(feature = "terminal") { 25 } else { 24 }
+        );
         for t in &tools {
             let field = match t.name.as_ref() {
                 "create_cell" | "set_project" | "connect_project" | "disconnect_project" => {
@@ -768,6 +777,8 @@ mod tests {
                 | "download_file" | "upload_file" | "start_process" | "read_process"
                 | "send_process" | "stop_process" | "download_chunk" | "upload_chunk"
                 | "inspect_cell" | "check_port" => "cell_id",
+                #[cfg(feature = "terminal")]
+                "terminal_cell" => "cell_id",
                 _ => panic!("unexpected route"),
             };
             assert!(
