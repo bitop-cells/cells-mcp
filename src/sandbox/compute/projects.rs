@@ -51,12 +51,12 @@ fn project_key(runner: &str, request_id: &str) -> String {
     op_key(runner, "project", request_id)
 }
 
-fn members_in_inventory(members: &[Member], inventory: &Inventory) -> bool {
+pub(super) fn members_in_inventory(members: &[Member], inventory: &Inventory) -> bool {
     let owned: HashSet<&str> = inventory.cells.iter().map(|c| c.id.as_str()).collect();
     members.iter().all(|m| owned.contains(m.cell_id.as_str()))
 }
 
-fn get_projects_request() -> Result<Request<Full<Bytes>>, String> {
+pub(super) fn get_projects_request() -> Result<Request<Full<Bytes>>, String> {
     Request::get(PROJECTS_PATH)
         .header("host", NAME)
         .body(Full::new(Bytes::new()))
@@ -76,7 +76,7 @@ fn post_project_request(key: &str, change: &ProjectChange) -> Result<Request<Ful
         .map_err(|_| "Invalid request".into())
 }
 
-fn get_error(status: StatusCode) -> String {
+pub(super) fn get_error(status: StatusCode) -> String {
     match status.as_u16() {
         400 | 422 => "Controller rejected projects request.",
         401 | 403 => "Compute projects access denied. Check runner permissions.",
@@ -101,7 +101,7 @@ fn post_error(status: StatusCode) -> String {
     .into()
 }
 
-fn verify_projects(value: Value, inventory: &Inventory) -> Result<Projects, String> {
+pub(super) fn verify_projects(value: Value, inventory: &Inventory) -> Result<Projects, String> {
     let projects: Projects = serde_json::from_value(value).map_err(|_| MISMATCH)?;
     if !projects.valid() {
         return Err(MISMATCH.into());
@@ -854,7 +854,7 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(compute_tools.len(), 20);
+        assert_eq!(compute_tools.len(), 22);
 
         let list = compute_tools
             .iter()

@@ -1,11 +1,19 @@
 //! Multi-Cell mode. A private directory holds operation intents. Authority and
 //! discovery come exclusively from fresh reads over the runner's mTLS session.
 mod binary;
+mod connections;
 mod inspect;
 mod process;
 mod projects;
 use super::*;
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunnerNetwork {
+    None,
+    Internet,
+    Project,
+}
 
 pub(super) enum Scope {
     Single,
@@ -13,7 +21,7 @@ pub(super) enum Scope {
     Cell {
         id: String,
         name: String,
-        internet: bool,
+        network: RunnerNetwork,
     },
 }
 
@@ -31,6 +39,7 @@ pub(super) struct Resources {
 enum Network {
     Isolated,
     Internet,
+    Project,
 }
 
 fn network_choice<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Network>, D::Error> {
@@ -49,7 +58,7 @@ struct Provision {
     image: Option<String>,
     /// amd64 (default) or arm64. arm64 runs isolated (loopback only).
     arch: Option<String>,
-    /// "isolated" (loopback only; wire "none") or "internet" (outbound HTTPS CONNECT proxy to public IPv4:443 only, no inbound or TAP; requires amd64 Ubuntu and an internet-enabled runner). When omitted, amd64 Ubuntu on an internet-enabled runner defaults to "internet"; all other cases run offline ("none"). Explicit "internet" never downgrades.
+    /// "isolated" (loopback only; wire "none"), "internet" (outbound HTTPS CONNECT proxy to public IPv4:443 only, no inbound or TAP; requires amd64 Ubuntu and an internet-enabled runner) or "project" (same-worker private TCP and DNS <member>.<project>.cells.internal via connect_project; no external access or automatic renewal; requires amd64 Ubuntu, compute_network: project and compute_projects: true; mutually exclusive with internet). When omitted, amd64 Ubuntu on an internet-enabled runner defaults to "internet"; all other cases including project-only runners run offline ("none"). Explicit "internet" and "project" never downgrade.
     #[serde(default, deserialize_with = "network_choice")]
     #[schemars(with = "Network")]
     network: Option<Network>,
@@ -93,13 +102,17 @@ fn op_key(actor: &str, purpose: &str, id: &str) -> String {
 
 impl Provision {
     fn validate(&self) -> Result<(), String> {
-        self.launch("valid", true).map(|_| ())
+        let policy = match self.network {
+            Some(Network::Project) => RunnerNetwork::Project,
+            _ => RunnerNetwork::Internet,
+        };
+        self.launch("valid", policy).map(|_| ())
     }
 
     fn launch(
         &self,
         runner: &str,
-        internet_allowed: bool,
+        policy: RunnerNetwork,
     ) -> Result<(String, String, Value, Resources), String> {
         if !key_valid(&self.request_id) || !(15..=3600).contains(&self.ttl) {
             return Err(
@@ -121,13 +134,22 @@ impl Provision {
                 if image != "ubuntu:24.04" || arch != "amd64" {
                     return Err("Internet egress requires amd64 Ubuntu".into());
                 }
-                if !internet_allowed {
+                if policy != RunnerNetwork::Internet {
                     return Err("Internet egress is not enabled for this runner".into());
                 }
                 "internet"
             }
+            Some(Network::Project) => {
+                if image != "ubuntu:24.04" || arch != "amd64" {
+                    return Err("Project networking requires amd64 Ubuntu".into());
+                }
+                if policy != RunnerNetwork::Project {
+                    return Err("Project networking is not enabled for this runner".into());
+                }
+                "project"
+            }
             None => {
-                if internet_allowed && image == "ubuntu:24.04" && arch == "amd64" {
+                if policy == RunnerNetwork::Internet && image == "ubuntu:24.04" && arch == "amd64" {
                     "internet"
                 } else {
                     "none"
@@ -264,8 +286,40 @@ impl Session {
             && me.get("compute_network").and_then(Value::as_str) == Some("internet")
     }
 
-    pub(super) fn internet_authorized(&self) -> bool {
-        matches!(self.scope, Scope::Cell { internet: true, .. })
+    pub(super) fn allows_project_network(&self, me: &Value) -> bool {
+        self.allows_projects(me)
+            && me.get("compute_network").and_then(Value::as_str) == Some("project")
+    }
+
+    pub(super) fn network_policy(&self, me: &Value) -> RunnerNetwork {
+        if self.allows_internet(me) {
+            RunnerNetwork::Internet
+        } else if self.allows_project_network(me) {
+            RunnerNetwork::Project
+        } else {
+            RunnerNetwork::None
+        }
+    }
+
+    pub(super) fn network_authorized(&self, network: &str) -> bool {
+        matches!(
+            (network, &self.scope),
+            ("none", _)
+                | (
+                    "internet",
+                    Scope::Cell {
+                        network: RunnerNetwork::Internet,
+                        ..
+                    },
+                )
+                | (
+                    "project",
+                    Scope::Cell {
+                        network: RunnerNetwork::Project,
+                        ..
+                    },
+                )
+        )
     }
 
     async fn inventory_with_account(&self, remote: &Remote) -> Result<(Inventory, Value), String> {
@@ -293,7 +347,7 @@ impl Session {
             .into_iter()
             .find(|row| row.id == id)
             .ok_or(MISMATCH)?;
-        let internet = self.allows_internet(&me);
+        let network = self.network_policy(&me);
         let dir = self.dir.join(id);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => File::open(&self.dir)
@@ -309,7 +363,7 @@ impl Session {
             scope: Scope::Cell {
                 id: item.id,
                 name: item.name,
-                internet,
+                network,
             },
         })
     }
@@ -353,7 +407,7 @@ impl Session {
             return Err(MISMATCH.into());
         }
         let mut cell = identity(v, name, ttl, true)?;
-        if cell.network == "internet"
+        if matches!(cell.network.as_str(), "internet" | "project")
             && (image != "ubuntu:24.04" || v.get("arch").is_some_and(|a| a != "amd64"))
         {
             return Err(MISMATCH.into());
@@ -459,7 +513,7 @@ impl Cells {
 
     #[tool(
         name = "create_cell",
-        description = "Launch a private-site VM with a fixed lease and a fresh request_id. Set network to \"isolated\" (loopback only, wire \"none\") or \"internet\" (outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound or TAP; requires amd64 Ubuntu on an internet-enabled runner and never downgrades). When network is omitted, amd64 Ubuntu on an internet-enabled runner defaults to \"internet\"; all other cases run offline (\"none\"). Reconcile uncertain launches via list_cells. Never repeat under a new key.",
+        description = "Launch a private-site VM with a fixed lease and a fresh request_id. Set network to \"isolated\" (loopback only, wire \"none\"), \"internet\" (outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound or TAP; requires amd64 Ubuntu on an internet-enabled runner and never downgrades), or \"project\" (same-worker private TCP and DNS <member>.<project>.cells.internal via connect_project; no external access or automatic renewal; requires amd64 Ubuntu, compute_network: project and compute_projects: true, mutually exclusive with internet, and never downgrades). When network is omitted, amd64 Ubuntu on an internet-enabled runner defaults to \"internet\"; all other cases including project-only runners run offline (\"none\"). Reconcile uncertain launches via list_cells. Never repeat under a new key.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -476,7 +530,7 @@ impl Cells {
         let _lock = session.lock()?;
         let (inventory, me) = session.inventory_with_account(&self.controller).await?;
         let (key, name, spec, resources) =
-            input.launch(&session.runner, session.allows_internet(&me))?;
+            input.launch(&session.runner, session.network_policy(&me))?;
         if let Some(row) = inventory.cells.iter().find(|c| c.request_id == key) {
             return Err(format!(
                 "Launch already assigned to {}. Check sandbox_status.",
@@ -504,7 +558,7 @@ impl Cells {
 
     #[tool(
         name = "sandbox_status",
-        description = "Verify one recorded Cell by ID and get its current state, wire network mode (\"internet\" or \"none\"), boot generation and expiry.",
+        description = "Verify one recorded Cell by ID and get its current state, wire network mode (\"internet\", \"project\" or \"none\"), boot generation and expiry.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn inspect_compute(
@@ -621,7 +675,7 @@ impl Cells {
 
     #[tool(
         name = "start_cell",
-        description = "Restart a stopped guest with a new generation, unchanged network mode and original expiry. Starting an internet Cell requires active runner internet authority.",
+        description = "Restart a stopped guest with a new generation, unchanged network mode and original expiry. Starting an internet or project Cell requires active runner authority for that network mode.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -696,10 +750,12 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 22);
         for t in &tools {
             let field = match t.name.as_ref() {
-                "create_cell" | "set_project" => "request_id",
+                "create_cell" | "set_project" | "connect_project" | "disconnect_project" => {
+                    "request_id"
+                }
                 "list_cells" | "list_projects" | "preview_cell" => continue,
                 "sandbox_status" | "exec_cell" | "delete_cell" | "start_cell" | "stop_cell"
                 | "download_file" | "upload_file" | "start_process" | "read_process"
@@ -719,16 +775,17 @@ mod tests {
     #[test]
     fn network_policy_defaults_and_bounded_shapes() {
         let v = json!({"ttl":300,"request_id":"4".repeat(32)});
-        let parse = |v: Value, internet: bool| {
+        let parse = |v: Value, policy: RunnerNetwork| {
             serde_json::from_value::<Provision>(v)
                 .ok()
-                .and_then(|p| p.launch("test", internet).ok())
+                .and_then(|p| p.launch("test", policy).ok())
         };
-        // Older / non-internet accounts default to offline ("none") and never downgrade explicit "internet".
-        let (key, name, spec, r) = parse(v.clone(), false).unwrap();
+        // Older / non-internet accounts default to offline ("none") and never downgrade explicit modes.
+        let (key, name, spec, r) = parse(v.clone(), RunnerNetwork::None).unwrap();
         assert_eq!(name, format!("sandbox-{}", &key[..12]));
         assert_eq!(spec["network"], "none");
         assert_eq!(spec["start"], true);
+        assert_eq!(spec["trust"], "private");
         assert_eq!(spec["arch"], "amd64");
         assert_eq!(
             r,
@@ -738,11 +795,19 @@ mod tests {
                 disk_gib: 4
             }
         );
-        // Explicit "isolated" sends wire "none" regardless of runner internet authority.
-        for internet in [false, true] {
+        // Omission stays isolated ("none") on a project-only runner, even for amd64 Ubuntu.
+        let (_, _, proj_default, _) = parse(v.clone(), RunnerNetwork::Project).unwrap();
+        assert_eq!(proj_default["network"], "none");
+        assert_eq!(proj_default["trust"], "private");
+        // Explicit "isolated" sends wire "none" regardless of runner network policy.
+        for policy in [
+            RunnerNetwork::None,
+            RunnerNetwork::Internet,
+            RunnerNetwork::Project,
+        ] {
             let mut iso = v.clone();
             iso["network"] = json!("isolated");
-            let (_, _, spec, _) = parse(iso, internet).unwrap();
+            let (_, _, spec, _) = parse(iso, policy).unwrap();
             assert_eq!(spec["network"], "none");
             assert_eq!(spec["start"], true);
         }
@@ -754,50 +819,89 @@ mod tests {
             json!({"ttl":300,"request_id":"4".repeat(32),"network":"internet"}),
             json!({"ttl":300,"request_id":"4".repeat(32),"image":"ubuntu","arch":"amd64","network":"internet","class":"nano"}),
         ] {
-            let (_, _, spec, _) = parse(input, true).unwrap();
+            let (_, _, spec, _) = parse(input, RunnerNetwork::Internet).unwrap();
             assert_eq!(spec["network"], "internet");
             assert_eq!(spec["image"], "ubuntu:24.04");
             assert_eq!(spec["arch"], "amd64");
+            assert_eq!(spec["trust"], "private");
             assert_eq!(spec["start"], true);
         }
-        // Omitted network stays offline on non-amd64 or non-Ubuntu even on an internet-enabled runner.
+        // Project-enabled runner accepts explicit "project" on amd64 Ubuntu (micro and nano).
+        for input in [
+            json!({"ttl":300,"request_id":"4".repeat(32),"network":"project"}),
+            json!({"ttl":300,"request_id":"4".repeat(32),"image":"ubuntu","arch":"amd64","network":"project","class":"nano"}),
+            json!({"ttl":300,"request_id":"4".repeat(32),"image":"ubuntu:24.04","arch":"amd64","network":"project"}),
+        ] {
+            let (_, _, spec, _) = parse(input, RunnerNetwork::Project).unwrap();
+            assert_eq!(spec["network"], "project");
+            assert_eq!(spec["image"], "ubuntu:24.04");
+            assert_eq!(spec["arch"], "amd64");
+            assert_eq!(spec["trust"], "private");
+            assert_eq!(spec["start"], true);
+        }
+        // Omitted network stays offline on non-amd64 or non-Ubuntu on internet and project runners.
         for (image, arch) in [
             ("busybox", "amd64"),
             ("ubuntu", "arm64"),
             ("busybox", "arm64"),
         ] {
-            let (_, _, spec, _) = parse(
-                json!({"ttl":300,"request_id":"4".repeat(32),"image":image,"arch":arch}),
-                true,
-            )
-            .unwrap();
-            assert_eq!(spec["network"], "none", "{image}/{arch}");
-            // Explicit "internet" must never downgrade on incompatible image/arch.
+            for policy in [RunnerNetwork::Internet, RunnerNetwork::Project] {
+                let (_, _, spec, _) = parse(
+                    json!({"ttl":300,"request_id":"4".repeat(32),"image":image,"arch":arch}),
+                    policy,
+                )
+                .unwrap();
+                assert_eq!(spec["network"], "none", "{image}/{arch}/{policy:?}");
+            }
+            // Explicit "internet" and "project" must never downgrade on incompatible image/arch.
             assert!(
                 parse(
                     json!({"ttl":300,"request_id":"4".repeat(32),"image":image,"arch":arch,"network":"internet"}),
-                    true,
+                    RunnerNetwork::Internet,
                 )
                 .is_none(),
-                "{image}/{arch}"
+                "internet {image}/{arch}"
+            );
+            assert!(
+                parse(
+                    json!({"ttl":300,"request_id":"4".repeat(32),"image":image,"arch":arch,"network":"project"}),
+                    RunnerNetwork::Project,
+                )
+                .is_none(),
+                "project {image}/{arch}"
             );
         }
-        // Explicit "internet" on an unauthorized runner must fail, never downgrade.
-        assert!(
-            parse(
-                json!({"ttl":300,"request_id":"4".repeat(32),"network":"internet"}),
-                false,
-            )
-            .is_none()
-        );
+        // Explicit "internet" and "project" are mutually exclusive and never downgrade.
+        for policy in [RunnerNetwork::None, RunnerNetwork::Project] {
+            assert!(
+                parse(
+                    json!({"ttl":300,"request_id":"4".repeat(32),"network":"internet"}),
+                    policy,
+                )
+                .is_none(),
+                "internet on {policy:?}"
+            );
+        }
+        for policy in [RunnerNetwork::None, RunnerNetwork::Internet] {
+            assert!(
+                parse(
+                    json!({"ttl":300,"request_id":"4".repeat(32),"network":"project"}),
+                    policy,
+                )
+                .is_none(),
+                "project on {policy:?}"
+            );
+        }
         for (field, bad) in [
             ("network", json!("none")),
             ("network", json!("private")),
             ("network", json!("packages")),
             ("network", json!("INTERNET")),
             ("network", json!("ISOLATED")),
+            ("network", json!("PROJECT")),
             ("network", json!("")),
             ("network", json!(" internet")),
+            ("network", json!("project ")),
             ("network", json!(null)),
             ("network", json!(true)),
             ("network", json!(1)),
@@ -816,11 +920,18 @@ mod tests {
         ] {
             let mut bad_input = v.clone();
             bad_input[field] = bad;
-            assert!(parse(bad_input, true).is_none(), "{field}");
+            assert!(
+                parse(bad_input.clone(), RunnerNetwork::Internet).is_none(),
+                "{field}"
+            );
+            assert!(
+                parse(bad_input, RunnerNetwork::Project).is_none(),
+                "{field}"
+            );
         }
         let (_, _, spec, r) = parse(
             json!({"ttl":3600,"request_id":"a".repeat(32),"image":"busybox","arch":"arm64","class":"nano","memory_mib":768,"disk_gib":2}),
-            true,
+            RunnerNetwork::Internet,
         )
         .unwrap();
         assert_eq!(spec["network"], "none");
@@ -830,28 +941,79 @@ mod tests {
     }
 
     #[test]
-    fn internet_authority_requires_exact_fresh_account_claim() {
+    fn internet_and_project_authority_require_exact_fresh_account_claims() {
         let base = json!({"principal":"test","role":"runner","kind":"service","max_cells":3,"file_transfer":"chunks-v1"});
         assert!(launcher().matches_account(&base));
         assert!(!launcher().allows_internet(&base));
+        assert!(!launcher().allows_project_network(&base));
+        assert_eq!(launcher().network_policy(&base), RunnerNetwork::None);
 
-        let mut granted = base.clone();
-        granted["compute_network"] = json!("internet");
-        assert!(launcher().matches_account(&granted));
-        assert!(launcher().allows_internet(&granted));
+        let mut granted_internet = base.clone();
+        granted_internet["compute_network"] = json!("internet");
+        assert!(launcher().matches_account(&granted_internet));
+        assert!(launcher().allows_internet(&granted_internet));
+        assert!(!launcher().allows_project_network(&granted_internet));
+        assert_eq!(
+            launcher().network_policy(&granted_internet),
+            RunnerNetwork::Internet
+        );
 
-        // Single-sandbox session never receives compute internet authority.
+        // Internet with compute_projects: true remains internet-only (mutually exclusive).
+        let mut internet_with_projects = granted_internet.clone();
+        internet_with_projects["compute_projects"] = json!(true);
+        assert!(launcher().allows_internet(&internet_with_projects));
+        assert!(!launcher().allows_project_network(&internet_with_projects));
+        assert_eq!(
+            launcher().network_policy(&internet_with_projects),
+            RunnerNetwork::Internet
+        );
+
+        // Project networking requires BOTH compute_network == "project" AND compute_projects == true.
+        let mut granted_project = base.clone();
+        granted_project["compute_network"] = json!("project");
+        granted_project["compute_projects"] = json!(true);
+        assert!(launcher().matches_account(&granted_project));
+        assert!(!launcher().allows_internet(&granted_project));
+        assert!(launcher().allows_project_network(&granted_project));
+        assert_eq!(
+            launcher().network_policy(&granted_project),
+            RunnerNetwork::Project
+        );
+
+        // compute_network == "project" without compute_projects == true is denied.
+        let mut project_without_flag = base.clone();
+        project_without_flag["compute_network"] = json!("project");
+        assert!(launcher().matches_account(&project_without_flag));
+        assert!(!launcher().allows_internet(&project_without_flag));
+        assert!(!launcher().allows_project_network(&project_without_flag));
+        assert_eq!(
+            launcher().network_policy(&project_without_flag),
+            RunnerNetwork::None
+        );
+        for bad_flag in [Value::Null, json!(false), json!("true"), json!(1)] {
+            let mut v = project_without_flag.clone();
+            v["compute_projects"] = bad_flag.clone();
+            assert!(!launcher().allows_project_network(&v), "{bad_flag}");
+            assert_eq!(launcher().network_policy(&v), RunnerNetwork::None);
+        }
+
+        // Single-sandbox session never receives compute internet or project authority.
         let single = Session {
             dir: PathBuf::from("/unused"),
             runner: "test".into(),
             scope: Scope::Single,
         };
-        let mut single_me = granted.clone();
+        let mut single_me = granted_internet.clone();
         single_me["max_cells"] = json!(1);
         assert!(single.matches_account(&single_me));
         assert!(!single.allows_internet(&single_me));
+        let mut single_proj = granted_project.clone();
+        single_proj["max_cells"] = json!(1);
+        assert!(single.matches_account(&single_proj));
+        assert!(!single.allows_project_network(&single_proj));
+        assert_eq!(single.network_policy(&single_proj), RunnerNetwork::None);
 
-        // Any value other than exact "internet" denies internet while keeping account usable.
+        // Any other compute_network value denies both internet and project while keeping account usable.
         for other in [
             Value::Null,
             json!("none"),
@@ -860,17 +1022,23 @@ mod tests {
             json!("packages"),
             json!("INTERNET"),
             json!("internet "),
+            json!("PROJECT"),
+            json!("project "),
             json!(true),
             json!(1),
             json!(["internet"]),
+            json!(["project"]),
         ] {
             let mut v = base.clone();
             v["compute_network"] = other.clone();
+            v["compute_projects"] = json!(true);
             assert!(launcher().matches_account(&v), "{other}");
             assert!(!launcher().allows_internet(&v), "{other}");
+            assert!(!launcher().allows_project_network(&v), "{other}");
+            assert_eq!(launcher().network_policy(&v), RunnerNetwork::None);
         }
 
-        // Disqualified runner identities never gain internet authority even with compute_network.
+        // Disqualified runner identities never gain internet or project authority.
         for (field, bad) in [
             ("principal", json!("other")),
             ("kind", json!("user")),
@@ -881,9 +1049,12 @@ mod tests {
             ("task_worker", json!(false)),
             ("file_transfer", Value::Null),
         ] {
-            let mut v = granted.clone();
-            v[field] = bad;
-            assert!(!launcher().allows_internet(&v), "{field}");
+            let mut v = granted_internet.clone();
+            v[field] = bad.clone();
+            assert!(!launcher().allows_internet(&v), "internet {field}");
+            let mut p = granted_project.clone();
+            p[field] = bad;
+            assert!(!launcher().allows_project_network(&p), "project {field}");
         }
     }
 
@@ -913,7 +1084,7 @@ mod tests {
             json!({"ttl":300,"request_id":"4".repeat(32),"network":"internet"}),
         )
         .unwrap();
-        let (_, name, spec, resources) = input.launch("test", true).unwrap();
+        let (_, name, spec, resources) = input.launch("test", RunnerNetwork::Internet).unwrap();
         assert_eq!(spec["network"], "internet");
 
         let ok = cell_reply(&name, "ubuntu:24.04", "internet", "running", 1);
@@ -933,21 +1104,71 @@ mod tests {
                 .is_ok()
         );
 
-        // Worker replying "none" when "internet" was requested must be rejected.
-        let mut downgraded = ok.clone();
-        downgraded["network"] = json!("none");
+        // Worker replying "none" or "project" when "internet" was requested must be rejected.
+        for wrong in ["none", "project"] {
+            let mut downgraded = ok.clone();
+            downgraded["network"] = json!(wrong);
+            assert!(
+                launcher()
+                    .verify_create(&downgraded, &name, 300, &spec, &resources)
+                    .is_err(),
+                "{wrong}"
+            );
+        }
+
+        // Project network create accepts exact "project" reply and rejects downgrades/mismatches.
+        let proj_input: Provision = serde_json::from_value(
+            json!({"ttl":300,"request_id":"5".repeat(32),"network":"project"}),
+        )
+        .unwrap();
+        let (_, proj_name, proj_spec, proj_res) =
+            proj_input.launch("test", RunnerNetwork::Project).unwrap();
+        assert_eq!(proj_spec["network"], "project");
+        let proj_ok = cell_reply(&proj_name, "ubuntu:24.04", "project", "running", 1);
+        let proj_cell = launcher()
+            .verify_create(&proj_ok, &proj_name, 300, &proj_spec, &proj_res)
+            .unwrap();
+        assert_eq!(proj_cell.network, "project");
+        let mut proj_with_placement = proj_ok.clone();
+        proj_with_placement["arch"] = json!("amd64");
+        proj_with_placement["trust"] = json!("private");
         assert!(
             launcher()
-                .verify_create(&downgraded, &name, 300, &spec, &resources)
-                .is_err()
+                .verify_create(&proj_with_placement, &proj_name, 300, &proj_spec, &proj_res)
+                .is_ok()
         );
+        for wrong in ["none", "internet"] {
+            let mut wrong_net = proj_ok.clone();
+            wrong_net["network"] = json!(wrong);
+            assert!(
+                launcher()
+                    .verify_create(&wrong_net, &proj_name, 300, &proj_spec, &proj_res)
+                    .is_err(),
+                "{wrong}"
+            );
+        }
+        for (field, bad) in [
+            ("image", json!("busybox")),
+            ("arch", json!("arm64")),
+            ("trust", json!("public")),
+        ] {
+            let mut bad_proj = proj_ok.clone();
+            bad_proj[field] = bad;
+            assert!(
+                launcher()
+                    .verify_create(&bad_proj, &proj_name, 300, &proj_spec, &proj_res)
+                    .is_err(),
+                "project {field}"
+            );
+        }
 
-        // Worker replying "internet" when "isolated" ("none") was requested must be rejected.
+        // Worker replying "internet" or "project" when "isolated" ("none") was requested must be rejected.
         let iso_input: Provision = serde_json::from_value(
             json!({"ttl":300,"request_id":"4".repeat(32),"network":"isolated"}),
         )
         .unwrap();
-        let (_, iso_name, iso_spec, iso_res) = iso_input.launch("test", true).unwrap();
+        let (_, iso_name, iso_spec, iso_res) =
+            iso_input.launch("test", RunnerNetwork::Internet).unwrap();
         assert_eq!(iso_spec["network"], "none");
         assert!(
             launcher()
@@ -960,17 +1181,20 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert!(
-            launcher()
-                .verify_create(
-                    &cell_reply(&iso_name, "ubuntu:24.04", "internet", "running", 1),
-                    &iso_name,
-                    300,
-                    &iso_spec,
-                    &iso_res,
-                )
-                .is_err()
-        );
+        for unexpected in ["internet", "project"] {
+            assert!(
+                launcher()
+                    .verify_create(
+                        &cell_reply(&iso_name, "ubuntu:24.04", unexpected, "running", 1),
+                        &iso_name,
+                        300,
+                        &iso_spec,
+                        &iso_res,
+                    )
+                    .is_err(),
+                "{unexpected}"
+            );
+        }
 
         // Malformed or mismatched fields on create must be rejected.
         for (field, bad) in [
@@ -1015,57 +1239,73 @@ mod tests {
     fn status_and_transitions_handle_policy_withdrawal_and_network_immutability() {
         let id = format!("c-{}", "a".repeat(32));
         let name = "sandbox-111111111111";
-        let bound = |internet: bool| Session {
+        let bound = |network: RunnerNetwork| Session {
             dir: PathBuf::from("/unused"),
             runner: "test".into(),
             scope: Scope::Cell {
                 id: id.clone(),
                 name: name.into(),
-                internet,
+                network,
             },
         };
 
-        // Reconnection/status sees both internet and isolated records even after policy withdrawal.
+        // Reconnection/status sees internet, project and isolated records even after policy withdrawal.
         let running_inet = cell_reply(name, "ubuntu:24.04", "internet", "running", 1);
         let stopped_inet = cell_reply(name, "ubuntu:24.04", "internet", "stopped", 1);
+        let running_proj = cell_reply(name, "ubuntu:24.04", "project", "running", 1);
+        let stopped_proj = cell_reply(name, "ubuntu:24.04", "project", "stopped", 1);
         let stopped_iso = cell_reply(name, "ubuntu:24.04", "none", "stopped", 1);
-        let withdrawn = bound(false);
-        let authorized = bound(true);
+        let withdrawn = bound(RunnerNetwork::None);
+        let auth_internet = bound(RunnerNetwork::Internet);
+        let auth_project = bound(RunnerNetwork::Project);
 
         let c_running_inet = withdrawn.verify_reply(&running_inet, name, 300).unwrap();
         assert_eq!(c_running_inet.network, "internet");
         let c_stopped_inet = withdrawn.verify_reply(&stopped_inet, name, 300).unwrap();
         assert_eq!(c_stopped_inet.network, "internet");
+        let c_running_proj = withdrawn.verify_reply(&running_proj, name, 300).unwrap();
+        assert_eq!(c_running_proj.network, "project");
+        let c_stopped_proj = withdrawn.verify_reply(&stopped_proj, name, 300).unwrap();
+        assert_eq!(c_stopped_proj.network, "project");
         let c_stopped_iso = withdrawn.verify_reply(&stopped_iso, name, 300).unwrap();
         assert_eq!(c_stopped_iso.network, "none");
 
-        // Malformed internet combinations on status are rejected.
-        assert!(
-            withdrawn
-                .verify_reply(
-                    &cell_reply(name, "busybox", "internet", "running", 1),
-                    name,
-                    300
-                )
-                .is_err()
-        );
-        let mut arm_inet = running_inet.clone();
-        arm_inet["arch"] = json!("arm64");
-        assert!(withdrawn.verify_reply(&arm_inet, name, 300).is_err());
+        // Malformed internet and project combinations on status are rejected.
+        for net in ["internet", "project"] {
+            assert!(
+                withdrawn
+                    .verify_reply(&cell_reply(name, "busybox", net, "running", 1), name, 300)
+                    .is_err(),
+                "busybox {net}"
+            );
+            let mut arm = cell_reply(name, "ubuntu:24.04", net, "running", 1);
+            arm["arch"] = json!("arm64");
+            assert!(
+                withdrawn.verify_reply(&arm, name, 300).is_err(),
+                "arm {net}"
+            );
+        }
 
         let target = Target {
             generation: 1,
             cell_id: id.clone(),
         };
 
-        // Safe stop is allowed for an internet Cell after policy withdrawal,
-        // skipping guest-exec quiesce because the controller denies exec after withdrawal.
+        // Safe stop is allowed for internet and project Cells after policy withdrawal,
+        // skipping guest-exec quiesce when authority for that network mode is withdrawn.
         assert!(!withdrawn.should_quiesce(&c_running_inet, false));
-        assert!(authorized.should_quiesce(&c_running_inet, false));
+        assert!(!auth_project.should_quiesce(&c_running_inet, false));
+        assert!(auth_internet.should_quiesce(&c_running_inet, false));
+        assert!(!withdrawn.should_quiesce(&c_running_proj, false));
+        assert!(!auth_internet.should_quiesce(&c_running_proj, false));
+        assert!(auth_project.should_quiesce(&c_running_proj, false));
         let running_iso = cell_reply(name, "ubuntu:24.04", "none", "running", 1);
         let c_running_iso = withdrawn.verify_reply(&running_iso, name, 300).unwrap();
         assert!(withdrawn.should_quiesce(&c_running_iso, false));
-        assert!(!authorized.should_quiesce(&c_stopped_inet, true));
+        assert!(auth_project.should_quiesce(&c_running_iso, false));
+        assert!(!auth_internet.should_quiesce(&c_stopped_inet, true));
+        assert!(!auth_project.should_quiesce(&c_stopped_proj, true));
+
         let (verb, expected_stop) = withdrawn
             .check_transition(&c_running_inet, &target, false)
             .unwrap();
@@ -1073,6 +1313,14 @@ mod tests {
         assert_eq!(expected_stop.state, "stopped");
         assert_eq!(expected_stop.network, "internet");
         assert_eq!(expected_stop.generation, 1);
+
+        let (verb, expected_proj_stop) = withdrawn
+            .check_transition(&c_running_proj, &target, false)
+            .unwrap();
+        assert_eq!(verb, "stop");
+        assert_eq!(expected_proj_stop.state, "stopped");
+        assert_eq!(expected_proj_stop.network, "project");
+        assert_eq!(expected_proj_stop.generation, 1);
 
         // Stop reply must preserve network without silent change.
         let mut stop_ok = running_inet.clone();
@@ -1089,33 +1337,70 @@ mod tests {
                 .verify_transition(&stop_changed, name, &expected_stop)
                 .is_err()
         );
+        let mut proj_stop_ok = running_proj.clone();
+        proj_stop_ok["state"] = json!("stopped");
+        assert!(
+            withdrawn
+                .verify_transition(&proj_stop_ok, name, &expected_proj_stop)
+                .is_ok()
+        );
+        for wrong in ["none", "internet"] {
+            let mut proj_stop_changed = proj_stop_ok.clone();
+            proj_stop_changed["network"] = json!(wrong);
+            assert!(
+                withdrawn
+                    .verify_transition(&proj_stop_changed, name, &expected_proj_stop)
+                    .is_err(),
+                "{wrong}"
+            );
+        }
 
-        // Starting a stopped internet Cell is blocked without fresh authority.
+        // Starting a stopped internet or project Cell is blocked without matching fresh authority.
         assert!(
             withdrawn
                 .check_transition(&c_stopped_inet, &target, true)
                 .is_err()
         );
-
-        // Starting a stopped isolated Cell remains allowed after internet policy withdrawal.
-        let (verb, expected_iso_start) = withdrawn
-            .check_transition(&c_stopped_iso, &target, true)
-            .unwrap();
-        assert_eq!(verb, "start");
-        assert_eq!(expected_iso_start.generation, 2);
-        assert_eq!(expected_iso_start.network, "none");
-        let mut iso_start_escalated = stopped_iso.clone();
-        iso_start_escalated["state"] = json!("running");
-        iso_start_escalated["generation"] = json!(2);
-        iso_start_escalated["network"] = json!("internet");
+        assert!(
+            auth_project
+                .check_transition(&c_stopped_inet, &target, true)
+                .is_err()
+        );
         assert!(
             withdrawn
-                .verify_transition(&iso_start_escalated, name, &expected_iso_start)
+                .check_transition(&c_stopped_proj, &target, true)
+                .is_err()
+        );
+        assert!(
+            auth_internet
+                .check_transition(&c_stopped_proj, &target, true)
                 .is_err()
         );
 
-        // Starting a stopped internet Cell succeeds with fresh authority and rejects silent downgrade.
-        let (verb, expected_inet_start) = authorized
+        // Starting a stopped isolated Cell remains allowed after policy withdrawal or under project policy.
+        for session in [&withdrawn, &auth_project] {
+            let (verb, expected_iso_start) = session
+                .check_transition(&c_stopped_iso, &target, true)
+                .unwrap();
+            assert_eq!(verb, "start");
+            assert_eq!(expected_iso_start.generation, 2);
+            assert_eq!(expected_iso_start.network, "none");
+            for escalated in ["internet", "project"] {
+                let mut iso_start_escalated = stopped_iso.clone();
+                iso_start_escalated["state"] = json!("running");
+                iso_start_escalated["generation"] = json!(2);
+                iso_start_escalated["network"] = json!(escalated);
+                assert!(
+                    session
+                        .verify_transition(&iso_start_escalated, name, &expected_iso_start)
+                        .is_err(),
+                    "{escalated}"
+                );
+            }
+        }
+
+        // Starting a stopped internet Cell succeeds with fresh internet authority and rejects silent change.
+        let (verb, expected_inet_start) = auth_internet
             .check_transition(&c_stopped_inet, &target, true)
             .unwrap();
         assert_eq!(verb, "start");
@@ -1125,17 +1410,43 @@ mod tests {
         inet_start_ok["state"] = json!("running");
         inet_start_ok["generation"] = json!(2);
         assert!(
-            authorized
+            auth_internet
                 .verify_transition(&inet_start_ok, name, &expected_inet_start)
                 .is_ok()
         );
         let mut inet_start_downgraded = inet_start_ok.clone();
         inet_start_downgraded["network"] = json!("none");
         assert!(
-            authorized
+            auth_internet
                 .verify_transition(&inet_start_downgraded, name, &expected_inet_start)
                 .is_err()
         );
+
+        // Starting a stopped project Cell succeeds with fresh project authority and rejects silent change.
+        let (verb, expected_proj_start) = auth_project
+            .check_transition(&c_stopped_proj, &target, true)
+            .unwrap();
+        assert_eq!(verb, "start");
+        assert_eq!(expected_proj_start.generation, 2);
+        assert_eq!(expected_proj_start.network, "project");
+        let mut proj_start_ok = stopped_proj.clone();
+        proj_start_ok["state"] = json!("running");
+        proj_start_ok["generation"] = json!(2);
+        assert!(
+            auth_project
+                .verify_transition(&proj_start_ok, name, &expected_proj_start)
+                .is_ok()
+        );
+        for wrong in ["none", "internet"] {
+            let mut proj_start_changed = proj_start_ok.clone();
+            proj_start_changed["network"] = json!(wrong);
+            assert!(
+                auth_project
+                    .verify_transition(&proj_start_changed, name, &expected_proj_start)
+                    .is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
@@ -1154,6 +1465,7 @@ mod tests {
         for phrase in [
             "isolated",
             "internet",
+            "project",
             "none",
             "CONNECT",
             "IPv4:443",
@@ -1161,13 +1473,18 @@ mod tests {
             "loopback only",
             "omitted",
             "never downgrades",
+            "same-worker",
+            "<member>.<project>.cells.internal",
+            "connect_project",
+            "no external access",
+            "automatic renewal",
         ] {
             assert!(desc.contains(phrase), "missing '{phrase}' in: {desc}");
         }
         let create_in = json!(create.input_schema);
         assert_eq!(
             create_in["properties"]["network"]["enum"],
-            json!(["isolated", "internet"])
+            json!(["isolated", "internet", "project"])
         );
         assert!(
             !create_in["required"]
@@ -1179,7 +1496,9 @@ mod tests {
         let net_out = create_out["properties"]["network"]["description"]
             .as_str()
             .unwrap();
-        assert!(net_out.contains("none") && net_out.contains("internet"));
+        assert!(
+            net_out.contains("none") && net_out.contains("internet") && net_out.contains("project")
+        );
 
         // Single-sandbox and preview_cell schemas stay offline without a network input.
         let single_tools = Tools {

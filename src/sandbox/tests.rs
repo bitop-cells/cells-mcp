@@ -39,6 +39,7 @@ fn exact_cell_and_lease() {
         ("generation", json!(0)),
         ("network", json!("private")),
         ("network", json!("internet")),
+        ("network", json!("project")),
         ("network", json!("isolated")),
         ("network", Value::Null),
         ("name", json!("other")),
@@ -123,5 +124,6 @@ fn command_bounds_and_single_target() {
         .is_err()
     );
     assert!(serde_json::from_value::<Create>(json!({"ttl":300,"network":"internet"})).is_err());
+    assert!(serde_json::from_value::<Create>(json!({"ttl":300,"network":"project"})).is_err());
     assert!(serde_json::from_value::<Create>(json!({"ttl":300,"network":"isolated"})).is_err());
 }

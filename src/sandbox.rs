@@ -33,7 +33,7 @@ struct Cell {
     generation: u64,
     state: String,
     image: String,
-    /// Wire network mode: "none" (isolated, loopback only) or "internet" (multi-cell outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound or TAP).
+    /// Wire network mode: "none" (isolated, loopback only), "internet" (multi-cell outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound or TAP) or "project" (multi-cell same-worker private TCP and DNS <member>.<project>.cells.internal via connect_project; no external access or automatic renewal).
     network: String,
     expires_at: u64,
     max_run_seconds: u32,
@@ -113,7 +113,7 @@ fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
     identity(v, name, ttl, false)
 }
 
-fn identity(v: &Value, name: &str, ttl: u32, allow_internet: bool) -> Result<Cell, String> {
+fn identity(v: &Value, name: &str, ttl: u32, multi: bool) -> Result<Cell, String> {
     let (id, generation) = job::target(v, name).ok_or(MISMATCH)?;
     let expires_at = v["expires_at"].as_u64().ok_or(MISMATCH)?;
     let now = SystemTime::now()
@@ -126,7 +126,7 @@ fn identity(v: &Value, name: &str, ttl: u32, allow_internet: bool) -> Result<Cel
         .ok_or(MISMATCH)?;
     let network = v["network"]
         .as_str()
-        .filter(|v| *v == "none" || (allow_internet && *v == "internet"))
+        .filter(|v| *v == "none" || (multi && matches!(*v, "internet" | "project")))
         .ok_or(MISMATCH)?;
     if v["max_run_seconds"].as_u64() != Some(u64::from(ttl))
         || !(15..=3600).contains(&ttl)
@@ -256,8 +256,13 @@ impl Session {
         if cell.id != target.cell_id || cell.generation != target.generation || cell.state != from {
             return Err(MISMATCH.into());
         }
-        if start && cell.network == "internet" && !self.internet_authorized() {
-            return Err("Internet egress is not enabled for this runner".into());
+        if start && !self.network_authorized(&cell.network) {
+            return Err(match cell.network.as_str() {
+                "internet" => "Internet egress is not enabled for this runner",
+                "project" => "Project networking is not enabled for this runner",
+                _ => MISMATCH,
+            }
+            .into());
         }
         let mut next = cell.clone();
         next.state = to.into();
@@ -282,7 +287,7 @@ impl Session {
         !start
             && self.multi()
             && cell.image == "ubuntu:24.04"
-            && (cell.network != "internet" || self.internet_authorized())
+            && self.network_authorized(&cell.network)
     }
 
     async fn transition(

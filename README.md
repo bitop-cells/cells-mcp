@@ -22,27 +22,36 @@ even from another directory.
 1. Generate a random 32-character lowercase hex `request_id` before launch.
    Call `create_cell` with that ID and a `ttl` of 15–3600 seconds. You can
    choose `image` ubuntu (24.04, default) or busybox, `arch` amd64 (default)
-   or arm64, `class` nano or micro (default), and optional `network`
-   `"isolated"` (loopback only, wire value `"none"`) or `"internet"`
-   (outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound access
-   or TAP device; wire value `"internet"`). Internet egress requires a
-   dedicated service runner whose fresh `/v1/me` advertises
-   `compute_network: "internet"`, `amd64` Ubuntu and immediate start. When
-   `network` is omitted, `amd64` Ubuntu on an internet-enabled runner
-   defaults to `"internet"`; all other combinations and runners without
-   `compute_network: "internet"` run offline (`"none"`). Explicit
-   `network: "internet"` never downgrades to offline. Within the runner
-   ceiling, `vcpu` is 1, `memory_mib` is 512–1024 in steps of 128 and
-   `disk_gib` is 1–4. Placement preview stays offline and covers standard
-   classes on AMD64 only.
+   or arm64, `class` nano or micro (default), and optional `network`:
+   - `"isolated"` (loopback only, wire value `"none"`),
+   - `"internet"` (outbound HTTPS CONNECT proxy to public IPv4:443 only; no
+     inbound access or TAP device; wire value `"internet"`), or
+   - `"project"` (same-worker private directed TCP and DNS
+     `<member>.<project>.cells.internal` granted separately through
+     `connect_project`; no external access or automatic renewal; wire value
+     `"project"`).
+
+   Internet egress requires a dedicated service runner whose fresh `/v1/me`
+   advertises `compute_network: "internet"`, `amd64` Ubuntu, private site and
+   immediate start. Project networking requires a dedicated service runner
+   whose fresh `/v1/me` advertises both `compute_network: "project"` and
+   `compute_projects: true`, `amd64` Ubuntu, private site and immediate start.
+   `"internet"` and `"project"` are mutually exclusive. When `network` is
+   omitted, `amd64` Ubuntu on an internet-enabled runner defaults to
+   `"internet"`; all other combinations — including project-only runners and
+   runners without `compute_network: "internet"` — run offline (`"none"`).
+   Explicit `network: "internet"` and `network: "project"` never downgrade to
+   offline. Within the runner ceiling, `vcpu` is 1, `memory_mib` is 512–1024
+   in steps of 128 and `disk_gib` is 1–4. Placement preview stays offline and
+   covers standard classes on AMD64 only.
 2. Use `list_cells` with no parameters for current assignments. If the
    launch reply is lost, pass the original `request_id` to `list_cells`.
    An empty result can mean the launch remains unconfirmed and still
    consumes quota. Have the operator reconcile before another attempt.
 3. Pass `cell_id` to `sandbox_status` for live state, wire `network` value
-   (`"internet"` or `"none"`), expiry and boot generation. A new launcher
-   directory can reconnect by ID to both internet and isolated Cells owned
-   by this runner. Controller ownership and the current boot are
+   (`"internet"`, `"project"` or `"none"`), expiry and boot generation. A new
+   launcher directory can reconnect by ID to internet, project and isolated
+   Cells owned by this runner. Controller ownership and the current boot are
    authoritative, including a restart performed outside this launcher.
    Placement selectors are enforced by the controller. Older workers omit
    architecture and trust from replies.
@@ -52,16 +61,18 @@ even from another directory.
    the runner, Cell ID and label, so the controller rejects repeats even
    after a lost local journal. Keep journals for reconciliation.
 5. Stop, start and delete require both `cell_id` and `generation`.
-   Stopping and deleting existing internet Cells remain available even
-   after runner internet policy is withdrawn. Starting a stopped internet
-   Cell requires fresh `/v1/me` internet authority. Transitions reject any
-   silent change to `network`. Check status after any interrupted
-   transition. Never infer deletion from a failed read. Check unit and
-   disk receipts.
-6. Multi-Cell compute mode also exposes `list_projects` and `set_project`
-   (20 tools in total, listed even for unsupported accounts). Every call
-   verifies a fresh `/v1/me` response for the dedicated compute runner with
-   `compute_projects: true` and checks all member Cell IDs against the
+   Stopping and deleting existing internet or project Cells remain available
+   even after runner network policy is withdrawn (guest quiesce is skipped
+   when policy for that network mode is withdrawn). Starting a stopped
+   internet or project Cell requires fresh `/v1/me` authority for that
+   network mode. Transitions reject any silent change to `network`. Check
+   status after any interrupted transition. Never infer deletion from a
+   failed read. Check unit and disk receipts.
+6. Multi-Cell compute mode also exposes `list_projects`, `set_project`,
+   `connect_project` and `disconnect_project` (22 tools in total, listed even
+   for unsupported accounts and refused when unauthorized). Every project
+   call verifies a fresh `/v1/me` response for the dedicated compute runner
+   with `compute_projects: true` and checks all member Cell IDs against the
    runner's current verified inventory. There is no owner input; the
    controller binds the namespace to the authenticated runner.
    - `list_projects` takes `{}` and reads active projects from
@@ -76,17 +87,42 @@ even from another directory.
      with a positive `revision` and empty `members` to delete the group.
      Recreating a deleted name continues its revision counter. Each runner
      and owner may have 8 active projects. Each Cell belongs to at most one
-     project. Projects have no guest, connectivity or DNS effects.
+     project. Project membership alone has no guest, connectivity or DNS
+     effects.
    - `set_project` derives a domain-separated deterministic ledger key from
      the runner, the `project` namespace and `request_id`, writes a local
      create-only journal intent before calling `POST /v1/compute/projects`,
      and never replays or retries automatically. On any uncertain result,
      reconcile explicitly with `list_projects` and use a fresh `request_id`
      and latest observed `revision` if another change is needed.
+7. Same-worker project connections (pilot scope) use `connect_project` and
+   `disconnect_project` on runners whose fresh `/v1/me` advertises both
+   `compute_network: "project"` and `compute_projects: true`. Both tools
+   verify the fresh account, prior `/v1/sandboxes` inventory and exact
+   existing project revision from `GET /v1/compute/projects` (requiring every
+   member of that project to be assigned in current inventory) before writing
+   a local create-only intent under the separate `connections` `op_key`
+   domain and calling `POST /v1/compute/connections` with `idempotency-key`:
+   - `connect_project` takes a fresh 32-character lowercase hex `request_id`,
+     `name`, positive `revision`, `seconds` (5–300) and `rules` (1–32 unique
+     `{from, to, port}` entries between distinct members of that project on
+     nonprivileged TCP ports `>= 1024`, excluding `3128`).
+   - `disconnect_project` takes only `{request_id, name, revision}` and sends
+     `seconds: 0` and `rules: []`.
+   - Responses are strictly verified against `{name, revision, expires_at, rules}`,
+     where `expires_at` is an absolute positive Unix timestamp for connect
+     and `0` for disconnect.
+   - Pilot limits: same-worker only, private directed TCP and private DNS
+     `<member>.<project>.cells.internal` for permitted destinations only, no
+     external access, and no automatic renewal. Never retry after a lost or
+     uncertain reply; call `disconnect_project` with a fresh `request_id` to
+     withdraw any active grant or wait at most 300 seconds after the attempt
+     for expiry.
 
 The default build, legacy single-Cell launcher, placement preview, local
 project jobs and controller-managed tasks remain offline and unchanged.
-No existing runner without `compute_network: "internet"` receives extra
+No existing runner without `compute_network: "internet"` or
+`compute_network: "project"` with `compute_projects: true` receives extra
 quota or network access.
 
 ### Development tools
