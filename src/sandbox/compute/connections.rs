@@ -239,12 +239,13 @@ impl Session {
     async fn authorize_connections(
         &self,
         remote: &Remote,
+        closing: bool,
     ) -> Result<(Inventory, Projects), String> {
         if !self.multi() {
             return Err(MISMATCH.into());
         }
         let me = self.authorize(remote).await?;
-        if !self.allows_project_network(&me) {
+        if !self.allows_projects(&me) || (!closing && !self.allows_project_network(&me)) {
             return Err(CONNECTIONS_DISABLED.into());
         }
         let inventory = Inventory::parse(read(remote, "/v1/sandboxes").await?)?;
@@ -288,7 +289,9 @@ impl Cells {
         let session = self.sandbox()?;
         let (request_id, wire) = input.validate()?;
         let _lock = session.lock()?;
-        let (inventory, projects) = session.authorize_connections(&self.controller).await?;
+        let (inventory, projects) = session
+            .authorize_connections(&self.controller, false)
+            .await?;
         let project = find_verified_project(&projects, &inventory, &wire.name, wire.revision)?;
         if !valid_rules(project, &wire.rules) {
             return Err(CONNECTION_RULES.into());
@@ -303,7 +306,7 @@ impl Cells {
 
     #[tool(
         name = "disconnect_project",
-        description = "Withdraw active same-worker private TCP and DNS (<member>.<project>.cells.internal) connections for an existing compute project revision. Requires fresh /v1/me compute_network: \"project\" and compute_projects: true and a verified project revision with every member in current inventory. Same-worker only; no external access or automatic renewal. Supply a fresh 32-character lowercase hex request_id. Never retry after loss; call disconnect_project again with a fresh request_id or wait at most 300 seconds after the attempt.",
+        description = "Withdraw active same-worker private TCP and DNS (<member>.<project>.cells.internal) connections for an existing compute project revision. Requires current project membership authority even if launch approval was withdrawn, and a verified project revision with every member in current inventory. Same-worker only; no external access or automatic renewal. Supply a fresh 32-character lowercase hex request_id. Never retry after loss; call disconnect_project again with a fresh request_id or wait at most 300 seconds after the attempt.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -318,7 +321,9 @@ impl Cells {
         let session = self.sandbox()?;
         let (request_id, wire) = input.validate()?;
         let _lock = session.lock()?;
-        let (inventory, projects) = session.authorize_connections(&self.controller).await?;
+        let (inventory, projects) = session
+            .authorize_connections(&self.controller, true)
+            .await?;
         let project = find_verified_project(&projects, &inventory, &wire.name, wire.revision)?;
         let key = connection_key(&session.runner, &request_id);
         session.record_connection_intent(&key, &wire)?;

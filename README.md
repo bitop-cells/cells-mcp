@@ -95,9 +95,10 @@ even from another directory.
      and never replays or retries automatically. On any uncertain result,
      reconcile explicitly with `list_projects` and use a fresh `request_id`
      and latest observed `revision` if another change is needed.
-7. Same-worker project connections (pilot scope) use `connect_project` and
-   `disconnect_project` on runners whose fresh `/v1/me` advertises both
-   `compute_network: "project"` and `compute_projects: true`. Both tools
+7. Opening same-worker project connections with `connect_project` requires
+   both `compute_network: "project"` and `compute_projects: true` in `/v1/me`.
+   A linked runner may still use `disconnect_project` after its network
+   approval is withdrawn. Both tools
    verify the fresh account, prior `/v1/sandboxes` inventory and exact
    existing project revision from `GET /v1/compute/projects` (requiring every
    member of that project to be assigned in current inventory) before writing
