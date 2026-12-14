@@ -477,7 +477,7 @@ while True:
                 with self.env_patch():
                     start = time.monotonic()
                     with self.assertRaises(RuntimeError) as cm:
-                        with sc.Client(fake, start + 0.25):
+                        with sc.Client(fake, start + (0.5 if mode == 'hang_init' else 5.0)):
                             pass
                     elapsed = time.monotonic() - start
                     if mode == "hang_init":
@@ -489,8 +489,9 @@ while True:
     def test_hung_call_session_deadline_no_writes_after_timeout(self):
         fake = self.make_server("hang_call", ignore_term=True)
         with self.env_patch():
-            start = time.monotonic()
-            with sc.Client(fake, start + 0.35) as client:
+            with sc.Client(fake, time.monotonic() + 5.0) as client:
+                start = time.monotonic()
+                client.shorten_deadline(start + 0.35)
                 with self.assertRaises(RuntimeError) as cm:
                     client.call("exec_cell", command="sleep 60")
                 elapsed = time.monotonic() - start
@@ -514,10 +515,11 @@ while True:
 
     def test_per_request_timeout_caps_long_session_deadline(self):
         fake = self.make_server("hang_call", ignore_term=True)
-        with self.env_patch(), mock.patch.object(sc, "REQUEST_TIMEOUT", 0.25):
-            start = time.monotonic()
-            with sc.Client(fake, start + 60.0) as client:
-                with self.assertRaises(RuntimeError):
+        # Exclude interpreter startup from the hung request's time budget.
+        with self.env_patch():
+            with sc.Client(fake, time.monotonic() + 60) as client:
+                start = time.monotonic()
+                with mock.patch.object(sc, "REQUEST_TIMEOUT", 0.25), self.assertRaises(RuntimeError):
                     client.call("exec_cell", command="sleep 60")
                 elapsed = time.monotonic() - start
                 self.assertLess(elapsed, 2.0)
@@ -551,8 +553,9 @@ while True:
     def test_nonblocking_bounded_write_timeout(self):
         fake = self.make_server("stall_write", ignore_term=True)
         with self.env_patch():
-            start = time.monotonic()
-            with sc.Client(fake, start + 0.35) as client:
+            with sc.Client(fake, time.monotonic() + 5.0) as client:
+                start = time.monotonic()
+                client.shorten_deadline(start + 0.35)
                 with self.assertRaises(RuntimeError):
                     client.call("upload_chunk", data="A" * (256 * 1024))
                 elapsed = time.monotonic() - start
