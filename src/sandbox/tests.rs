@@ -38,6 +38,9 @@ fn exact_cell_and_lease() {
         ("id", json!("c-../x")),
         ("generation", json!(0)),
         ("network", json!("private")),
+        ("network", json!("internet")),
+        ("network", json!("isolated")),
+        ("network", Value::Null),
         ("name", json!("other")),
         ("image", json!("busybox")),
         ("vcpu", json!(2)),
@@ -119,4 +122,6 @@ fn command_bounds_and_single_target() {
         )
         .is_err()
     );
+    assert!(serde_json::from_value::<Create>(json!({"ttl":300,"network":"internet"})).is_err());
+    assert!(serde_json::from_value::<Create>(json!({"ttl":300,"network":"isolated"})).is_err());
 }

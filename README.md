@@ -20,32 +20,49 @@ trust boundary. Every client with that identity can control its Cells,
 even from another directory.
 
 1. Generate a random 32-character lowercase hex `request_id` before launch.
-   Call `create_cell` with that ID and a `ttl` of 15–3600 seconds. The
-   default is an offline Ubuntu 24.04 micro on private AMD64 capacity.
-   You can choose `image` ubuntu or busybox, `arch` amd64 or arm64, and
-   `class` nano or micro. Within the runner ceiling, `vcpu` is 1,
-   `memory_mib` is 512–1024 in steps of 128 and `disk_gib` is 1–4.
-   Placement preview covers standard classes on AMD64 only.
+   Call `create_cell` with that ID and a `ttl` of 15–3600 seconds. You can
+   choose `image` ubuntu (24.04, default) or busybox, `arch` amd64 (default)
+   or arm64, `class` nano or micro (default), and optional `network`
+   `"isolated"` (loopback only, wire value `"none"`) or `"internet"`
+   (outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound access
+   or TAP device; wire value `"internet"`). Internet egress requires a
+   dedicated service runner whose fresh `/v1/me` advertises
+   `compute_network: "internet"`, `amd64` Ubuntu and immediate start. When
+   `network` is omitted, `amd64` Ubuntu on an internet-enabled runner
+   defaults to `"internet"`; all other combinations and runners without
+   `compute_network: "internet"` run offline (`"none"`). Explicit
+   `network: "internet"` never downgrades to offline. Within the runner
+   ceiling, `vcpu` is 1, `memory_mib` is 512–1024 in steps of 128 and
+   `disk_gib` is 1–4. Placement preview stays offline and covers standard
+   classes on AMD64 only.
 2. Use `list_cells` with no parameters for current assignments. If the
    launch reply is lost, pass the original `request_id` to `list_cells`.
    An empty result can mean the launch remains unconfirmed and still
    consumes quota. Have the operator reconcile before another attempt.
-3. Pass `cell_id` to `sandbox_status` for live state, expiry and boot
-   generation. A new launcher directory can reconnect by ID. Controller
-   ownership and the current boot are authoritative, including a restart
-   performed outside this launcher. Placement selectors are enforced by
-   the controller. Older workers omit architecture and trust from replies.
+3. Pass `cell_id` to `sandbox_status` for live state, wire `network` value
+   (`"internet"` or `"none"`), expiry and boot generation. A new launcher
+   directory can reconnect by ID to both internet and isolated Cells owned
+   by this runner. Controller ownership and the current boot are
+   authoritative, including a restart performed outside this launcher.
+   Placement selectors are enforced by the controller. Older workers omit
+   architecture and trust from replies.
 4. Use the sandbox tools below with `cell_id` added to every command
    and file call. A new `command_id` is required per Cell across uploads,
    commands, boots and launcher changes. Operation keys are derived from
    the runner, Cell ID and label, so the controller rejects repeats even
    after a lost local journal. Keep journals for reconciliation.
 5. Stop, start and delete require both `cell_id` and `generation`.
-   Check status after any interrupted transition. Never infer deletion
-   from a failed read. Check unit and disk receipts.
+   Stopping and deleting existing internet Cells remain available even
+   after runner internet policy is withdrawn. Starting a stopped internet
+   Cell requires fresh `/v1/me` internet authority. Transitions reject any
+   silent change to `network`. Check status after any interrupted
+   transition. Never infer deletion from a failed read. Check unit and
+   disk receipts.
 
-The default build and the legacy single-Cell launcher remain separate.
-No existing runner receives extra quota or network access.
+The default build, legacy single-Cell launcher, placement preview, local
+project jobs and controller-managed tasks remain offline and unchanged.
+No existing runner without `compute_network: "internet"` receives extra
+quota or network access.
 
 ### Development tools
 

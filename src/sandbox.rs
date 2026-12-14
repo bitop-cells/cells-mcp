@@ -26,13 +26,14 @@ pub(super) struct Session {
     scope: compute::Scope,
 }
 
-#[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Cell {
     id: String,
     generation: u64,
     state: String,
     image: String,
+    /// Wire network mode: "none" (isolated, loopback only) or "internet" (multi-cell outbound HTTPS CONNECT proxy to public IPv4:443 only; no inbound or TAP).
     network: String,
     expires_at: u64,
     max_run_seconds: u32,
@@ -109,10 +110,10 @@ fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
     {
         return Err(MISMATCH.into());
     }
-    identity(v, name, ttl)
+    identity(v, name, ttl, false)
 }
 
-fn identity(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
+fn identity(v: &Value, name: &str, ttl: u32, allow_internet: bool) -> Result<Cell, String> {
     let (id, generation) = job::target(v, name).ok_or(MISMATCH)?;
     let expires_at = v["expires_at"].as_u64().ok_or(MISMATCH)?;
     let now = SystemTime::now()
@@ -123,8 +124,11 @@ fn identity(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
         .as_str()
         .filter(|v| matches!(*v, "running" | "stopped"))
         .ok_or(MISMATCH)?;
-    if v["network"] != "none"
-        || v["max_run_seconds"] != ttl
+    let network = v["network"]
+        .as_str()
+        .filter(|v| *v == "none" || (allow_internet && *v == "internet"))
+        .ok_or(MISMATCH)?;
+    if v["max_run_seconds"].as_u64() != Some(u64::from(ttl))
         || !(15..=3600).contains(&ttl)
         || expires_at <= now
         || expires_at > now + u64::from(ttl) + 5
@@ -136,7 +140,7 @@ fn identity(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
         generation,
         state: state.into(),
         image: v["image"].as_str().ok_or(MISMATCH)?.into(),
-        network: "none".into(),
+        network: network.into(),
         expires_at,
         max_run_seconds: ttl,
         resources: None,
@@ -150,7 +154,7 @@ impl Session {
             && me.get("task_worker").is_none()
             && me["file_transfer"] == "chunks-v1"
     }
-    async fn authorize(&self, remote: &Remote) -> Result<(), String> {
+    async fn authorize(&self, remote: &Remote) -> Result<Value, String> {
         let req = Request::get("/v1/me")
             .header("host", NAME)
             .body(Full::new(Bytes::new()))
@@ -162,7 +166,7 @@ impl Session {
         if !self.matches_account(&me) {
             return Err("Sandbox runner permissions changed".into());
         }
-        Ok(())
+        Ok(me)
     }
     pub(super) fn open(dir: PathBuf, me: &Value) -> Result<Self, String> {
         let runner = me["principal"].as_str().unwrap_or("");
@@ -238,14 +242,12 @@ impl Session {
         Ok(cell)
     }
 
-    async fn transition(
+    fn check_transition(
         &self,
-        remote: &Remote,
-        target: Target,
+        cell: &Cell,
+        target: &Target,
         start: bool,
-    ) -> Result<Json<Cell>, String> {
-        let _lock = self.lock()?;
-        let mut cell = self.current(remote).await?;
+    ) -> Result<(&'static str, Cell), String> {
         let (verb, from, to) = if start {
             ("start", "stopped", "running")
         } else {
@@ -254,7 +256,45 @@ impl Session {
         if cell.id != target.cell_id || cell.generation != target.generation || cell.state != from {
             return Err(MISMATCH.into());
         }
-        if !start && self.multi() && cell.image == "ubuntu:24.04" {
+        if start && cell.network == "internet" && !self.internet_authorized() {
+            return Err("Internet egress is not enabled for this runner".into());
+        }
+        let mut next = cell.clone();
+        next.state = to.into();
+        if start {
+            next.generation = cell.generation.checked_add(1).ok_or(UNCERTAIN)?;
+        }
+        Ok((verb, next))
+    }
+
+    fn verify_transition(&self, reply: &Value, name: &str, expected: &Cell) -> Result<(), String> {
+        if self
+            .verify_reply(reply, name, expected.max_run_seconds)
+            .map_err(|_| UNCERTAIN)?
+            != *expected
+        {
+            return Err(UNCERTAIN.into());
+        }
+        Ok(())
+    }
+
+    fn should_quiesce(&self, cell: &Cell, start: bool) -> bool {
+        !start
+            && self.multi()
+            && cell.image == "ubuntu:24.04"
+            && (cell.network != "internet" || self.internet_authorized())
+    }
+
+    async fn transition(
+        &self,
+        remote: &Remote,
+        target: Target,
+        start: bool,
+    ) -> Result<Json<Cell>, String> {
+        let _lock = self.lock()?;
+        let cell = self.current(remote).await?;
+        let (verb, next) = self.check_transition(&cell, &target, start)?;
+        if self.should_quiesce(&cell, start) {
             self.quiesce(remote, &cell).await?;
         }
         let key = job::key().map_err(|_| JOURNAL)?;
@@ -271,22 +311,12 @@ impl Session {
         )
         .await
         .map_err(String::from)?;
-        cell.state = to.into();
+        self.verify_transition(&v, &name, &next)?;
         if start {
-            cell.generation = cell.generation.checked_add(1).ok_or(UNCERTAIN)?;
-        }
-        if self
-            .verify_reply(&v, &name, cell.max_run_seconds)
-            .map_err(|_| UNCERTAIN)?
-            != cell
-        {
-            return Err(UNCERTAIN.into());
-        }
-        if start {
-            self.record(&format!("boot-{}.json", cell.generation), &cell)
+            self.record(&format!("boot-{}.json", next.generation), &next)
                 .map_err(|_| UNCERTAIN)?;
         }
-        Ok(Json(cell))
+        Ok(Json(next))
     }
 
     async fn current(&self, remote: &Remote) -> Result<Cell, String> {

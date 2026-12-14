@@ -517,6 +517,7 @@ mod tests {
             scope: Scope::Cell {
                 id: ID.into(),
                 name: "sandbox-000000000000".into(),
+                internet: false,
             },
         };
         let sha = "c".repeat(64);
