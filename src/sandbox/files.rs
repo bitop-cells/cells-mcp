@@ -8,16 +8,16 @@ const LIMIT: usize = 16384;
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WriteFile {
-    generation: u64,
-    command_id: String,
-    name: String,
-    data: String,
+    pub(super) generation: u64,
+    pub(super) command_id: String,
+    pub(super) name: String,
+    pub(super) data: String,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReadFile {
-    generation: u64,
-    name: String,
+    pub(super) generation: u64,
+    pub(super) name: String,
 }
 #[derive(Serialize, schemars::JsonSchema)]
 pub(super) struct Uploaded {
@@ -50,7 +50,7 @@ impl Session {
             id: &cell.id,
             generation: cell.generation,
         };
-        let key = job::key().map_err(|_| JOURNAL)?;
+        let key = self.command_key(&cell.id, &input.command_id)?;
         let bytes = input.data.len();
         let sha256 = digest(input.data.as_bytes());
         self.record(

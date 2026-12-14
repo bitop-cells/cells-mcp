@@ -7,7 +7,47 @@ private sites, admission and capacity, including the VM's memory overhead.
 The tool never reserves a name, creates a Cell or sends a shell command.
 See [controller-managed tasks](#controller-managed-tasks) for a durable queue and reports.
 
-## Interactive sandbox (isolated prototype)
+## Interactive compute for a dedicated runner
+
+Build with `cargo build --release --locked --features sandbox`. A trusted
+launcher selects the RC21 multi-Cell tools by setting `CELLS_COMPUTE_DIR`
+to an absolute private directory (0700) and configuring the private API,
+runner identity and key directory below. Leave all other mode selectors
+unset, including `CELLS_SANDBOX_DIR`. Use a dedicated service runner
+with file transfer, a quota of 1–8 and no task grant. Startup checks
+the authenticated runner and inventory endpoint. Use one runner per
+trust boundary. Every client with that identity can control its Cells,
+even from another directory.
+
+1. Generate a random 32-character lowercase hex `request_id` before launch.
+   Call `create_cell` with that ID and a `ttl` of 15–3600 seconds. The
+   default is an offline Ubuntu 24.04 micro on private AMD64 capacity.
+   You can choose `image` ubuntu or busybox, `arch` amd64 or arm64, and
+   `class` nano or micro. Within the runner ceiling, `vcpu` is 1,
+   `memory_mib` is 512–1024 in steps of 128 and `disk_gib` is 1–4.
+   Placement preview covers standard classes on AMD64 only.
+2. Use `list_cells` with no parameters for current assignments. If the
+   launch reply is lost, pass the original `request_id` to `list_cells`.
+   An empty result can mean the launch remains unconfirmed and still
+   consumes quota. Have the operator reconcile before another attempt.
+3. Pass `cell_id` to `sandbox_status` for live state, expiry and boot
+   generation. A new launcher directory can reconnect by ID. Controller
+   ownership and the current boot are authoritative, including a restart
+   performed outside this launcher. Placement selectors are enforced by
+   the controller. Older workers omit architecture and trust from replies.
+4. Use the sandbox tools below with `cell_id` added to every command
+   and file call. A new `command_id` is required per Cell across uploads,
+   commands, boots and launcher changes. Operation keys are derived from
+   the runner, Cell ID and label, so the controller rejects repeats even
+   after a lost local journal. Keep journals for reconciliation.
+5. Stop, start and delete require both `cell_id` and `generation`.
+   Check status after any interrupted transition. Never infer deletion
+   from a failed read. Check unit and disk receipts.
+
+The default build and the legacy single-Cell launcher remain separate.
+No existing runner receives extra quota or network access.
+
+## Interactive sandbox (single Cell)
 
 A local agent can keep using one leased machine through separate tool calls.
 No task plan is required. This experimental build accepts agent-written shell
@@ -52,7 +92,7 @@ A lost launch, start or delete receipt may require operator recovery.
 Use a new private directory only after confirming the previous allocation
 has been released. This prototype has no renewal, internet access or
 automatic replacement. The isolated database fixture uses a container
-with PostgreSQL preinstalled. Live Firecracker acceptance is pending.
+with PostgreSQL preinstalled. The separate live Firecracker trial verified launch, reconnect, disk persistence across restart, deletion and disconnected expiry.
 
 ## Use
 

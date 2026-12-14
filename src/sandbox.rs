@@ -1,6 +1,7 @@
 //! One dedicated runner and private journal per sandbox. A stdio connection
 //! owns neither the VM lifetime nor its identity. No task or host selectors.
 use super::*;
+mod compute;
 mod files;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ const MISMATCH: &str =
 pub(super) struct Session {
     dir: PathBuf,
     runner: String,
+    scope: compute::Scope,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, PartialEq)]
@@ -34,6 +36,8 @@ struct Cell {
     network: String,
     expires_at: u64,
     max_run_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resources: Option<compute::Resources>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -98,6 +102,17 @@ fn valid_command(args: &Command) -> bool {
 }
 
 fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
+    if v["image"] != "ubuntu:24.04"
+        || v["vcpu"] != 1
+        || v["memory_mib"] != 1024
+        || v["disk_mib"] != 4096
+    {
+        return Err(MISMATCH.into());
+    }
+    identity(v, name, ttl)
+}
+
+fn identity(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
     let (id, generation) = job::target(v, name).ok_or(MISMATCH)?;
     let expires_at = v["expires_at"].as_u64().ok_or(MISMATCH)?;
     let now = SystemTime::now()
@@ -108,11 +123,7 @@ fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
         .as_str()
         .filter(|v| matches!(*v, "running" | "stopped"))
         .ok_or(MISMATCH)?;
-    if v["image"] != "ubuntu:24.04"
-        || v["network"] != "none"
-        || v["vcpu"] != 1
-        || v["memory_mib"] != 1024
-        || v["disk_mib"] != 4096
+    if v["network"] != "none"
         || v["max_run_seconds"] != ttl
         || !(15..=3600).contains(&ttl)
         || expires_at <= now
@@ -124,10 +135,11 @@ fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
         id: id.to_owned(),
         generation,
         state: state.into(),
-        image: "ubuntu:24.04".into(),
+        image: v["image"].as_str().ok_or(MISMATCH)?.into(),
         network: "none".into(),
         expires_at,
         max_run_seconds: ttl,
+        resources: None,
     })
 }
 
@@ -147,7 +159,7 @@ impl Session {
             .send(req, 15)
             .await
             .map_err(|_| "Cannot verify sandbox runner")?;
-        if !Self::allowed(&me, &self.runner) {
+        if !self.matches_account(&me) {
             return Err("Sandbox runner permissions changed".into());
         }
         Ok(())
@@ -163,6 +175,7 @@ impl Session {
         Ok(Self {
             dir,
             runner: runner.into(),
+            scope: compute::Scope::Single,
         })
     }
     // Hold across each read or mutation, including competing stdio processes.
@@ -242,7 +255,7 @@ impl Session {
             return Err(MISMATCH.into());
         }
         let key = job::key().map_err(|_| JOURNAL)?;
-        let name = self.load()?.name;
+        let name = self.bound_name()?;
         self.record(
             &format!("{verb}-{}.json", cell.generation),
             &json!({"key":key,"cell_id":cell.id,"generation":cell.generation}),
@@ -259,7 +272,11 @@ impl Session {
         if start {
             cell.generation = cell.generation.checked_add(1).ok_or(UNCERTAIN)?;
         }
-        if verified(&v, &name, cell.max_run_seconds).map_err(|_| UNCERTAIN)? != cell {
+        if self
+            .verify_reply(&v, &name, cell.max_run_seconds)
+            .map_err(|_| UNCERTAIN)?
+            != cell
+        {
             return Err(UNCERTAIN.into());
         }
         if start {
@@ -270,6 +287,9 @@ impl Session {
     }
 
     async fn current(&self, remote: &Remote) -> Result<Cell, String> {
+        if self.multi() {
+            return self.current_compute(remote).await;
+        }
         let r = self.load()?;
         self.authorize(remote).await?;
         let req = Request::get(format!("/v1/cells/{}", r.cell.id))
@@ -390,36 +410,7 @@ impl Cells {
         &self,
         Parameters(args): Parameters<Command>,
     ) -> Result<Json<Output>, String> {
-        if !valid_command(&args) {
-            return Err(
-                "Provide a lowercase command label and 1–1024 bytes of shell code without NULs"
-                    .into(),
-            );
-        }
-        let session = self.sandbox()?;
-        let _lock = session.lock()?;
-        let cell = session.running(&self.controller, args.generation).await?;
-        let key = job::key().map_err(|_| JOURNAL)?;
-        session.record(
-            &format!("exec-{}.json", args.command_id),
-            &json!({"key":key,"cell_id":cell.id,"generation":cell.generation}),
-        )?;
-        let guest = job::Guest {
-            remote: &self.controller,
-            id: &cell.id,
-            generation: cell.generation,
-        };
-        let r = guest.exec(&key, &args.command).await?;
-        let exit_code = r["exit_code"]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or(UNCERTAIN)?;
-        let mut chars = r["output"].as_str().ok_or(UNCERTAIN)?.chars();
-        Ok(Json(Output {
-            exit_code,
-            untrusted_output: chars.by_ref().take(4096).collect(),
-            truncated: chars.next().is_some(),
-        }))
+        self.sandbox()?.exec_cell(&self.controller, args).await
     }
 
     #[tool(
@@ -435,41 +426,7 @@ impl Cells {
         &self,
         Parameters(args): Parameters<Target>,
     ) -> Result<Json<Removed>, String> {
-        let session = self.sandbox()?;
-        let _lock = session.lock()?;
-        let cell = session.current(&self.controller).await?;
-        if cell.id != args.cell_id || cell.generation != args.generation {
-            return Err(MISMATCH.into());
-        }
-        let key = job::key().map_err(|_| JOURNAL)?;
-        session.record(
-            "delete.json",
-            &json!({"key":key,"cell_id":cell.id,"generation":cell.generation}),
-        )?;
-        let r = job::mutate(
-            &self.controller,
-            Request::delete(format!("/v1/cells/{}", cell.id)),
-            &key,
-            json!({"generation":cell.generation}),
-        )
-        .await
-        .map_err(String::from)?;
-        if r["id"] != cell.id
-            || r["state"] != "deleted"
-            || r["disk_removed"] != true
-            || r["unit_removed"] != true
-        {
-            return Err(UNCERTAIN.into());
-        }
-        let removed = Removed {
-            cell_id: cell.id,
-            disk_removed: true,
-            unit_removed: true,
-        };
-        session
-            .record("deleted.json", &removed)
-            .map_err(|_| UNCERTAIN)?;
-        Ok(Json(removed))
+        self.sandbox()?.delete_cell(&self.controller, args).await
     }
 
     #[tool(
@@ -533,5 +490,77 @@ impl Cells {
         Parameters(input): Parameters<ReadFile>,
     ) -> Result<Json<Contents>, String> {
         self.sandbox()?.read_file(&self.controller, input).await
+    }
+}
+
+impl Session {
+    async fn exec_cell(&self, remote: &Remote, args: Command) -> Result<Json<Output>, String> {
+        if !valid_command(&args) {
+            return Err(
+                "Provide a lowercase command label and 1–1024 bytes of shell code without NULs"
+                    .into(),
+            );
+        }
+        let _lock = self.lock()?;
+        let cell = self.running(remote, args.generation).await?;
+        let key = self.command_key(&cell.id, &args.command_id)?;
+        self.record(
+            &format!("exec-{}.json", args.command_id),
+            &json!({"key":key,"cell_id":cell.id,"generation":cell.generation}),
+        )?;
+        let guest = job::Guest {
+            remote,
+            id: &cell.id,
+            generation: cell.generation,
+        };
+        let r = guest.exec(&key, &args.command).await?;
+        let exit_code = r["exit_code"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or(UNCERTAIN)?;
+        let mut chars = r["output"].as_str().ok_or(UNCERTAIN)?.chars();
+        Ok(Json(Output {
+            exit_code,
+            untrusted_output: chars.by_ref().take(4096).collect(),
+            truncated: chars.next().is_some(),
+        }))
+    }
+}
+
+impl Session {
+    async fn delete_cell(&self, remote: &Remote, args: Target) -> Result<Json<Removed>, String> {
+        let _lock = self.lock()?;
+        let cell = self.current(remote).await?;
+        if cell.id != args.cell_id || cell.generation != args.generation {
+            return Err(MISMATCH.into());
+        }
+        let key = job::key().map_err(|_| JOURNAL)?;
+        self.record(
+            "delete.json",
+            &json!({"key":key,"cell_id":cell.id,"generation":cell.generation}),
+        )?;
+        let r = job::mutate(
+            remote,
+            Request::delete(format!("/v1/cells/{}", cell.id)),
+            &key,
+            json!({"generation":cell.generation}),
+        )
+        .await
+        .map_err(String::from)?;
+        if r["id"] != cell.id
+            || r["state"] != "deleted"
+            || r["disk_removed"] != true
+            || r["unit_removed"] != true
+        {
+            return Err(UNCERTAIN.into());
+        }
+        let removed = Removed {
+            cell_id: cell.id,
+            disk_removed: true,
+            unit_removed: true,
+        };
+        self.record("deleted.json", &removed)
+            .map_err(|_| UNCERTAIN)?;
+        Ok(Json(removed))
     }
 }
