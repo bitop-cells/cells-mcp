@@ -58,6 +58,31 @@ even from another directory.
    silent change to `network`. Check status after any interrupted
    transition. Never infer deletion from a failed read. Check unit and
    disk receipts.
+6. Multi-Cell compute mode also exposes `list_projects` and `set_project`
+   (20 tools in total, listed even for unsupported accounts). Every call
+   verifies a fresh `/v1/me` response for the dedicated compute runner with
+   `compute_projects: true` and checks all member Cell IDs against the
+   runner's current verified inventory. There is no owner input; the
+   controller binds the namespace to the authenticated runner.
+   - `list_projects` takes `{}` and reads active projects from
+     `GET /v1/compute/projects`.
+   - `set_project` takes a fresh 32-character lowercase hex `request_id`,
+     `name`, `revision`, `members` (`[{name, cell_id}]`, 0–8 entries) and
+     `delete` (`bool`). Project and member labels start with a lowercase
+     ASCII letter and use lowercase letters, digits and internal hyphens
+     (max 31 characters, no trailing hyphen). Use `revision: 0` with
+     `delete: false` to create a project, supply the exact positive
+     `revision` to atomically replace its membership, or set `delete: true`
+     with a positive `revision` and empty `members` to delete the group.
+     Recreating a deleted name continues its revision counter. Each runner
+     and owner may have 8 active projects. Each Cell belongs to at most one
+     project. Projects have no guest, connectivity or DNS effects.
+   - `set_project` derives a domain-separated deterministic ledger key from
+     the runner, the `project` namespace and `request_id`, writes a local
+     create-only journal intent before calling `POST /v1/compute/projects`,
+     and never replays or retries automatically. On any uncertain result,
+     reconcile explicitly with `list_projects` and use a fresh `request_id`
+     and latest observed `revision` if another change is needed.
 
 The default build, legacy single-Cell launcher, placement preview, local
 project jobs and controller-managed tasks remain offline and unchanged.

@@ -3,6 +3,7 @@
 mod binary;
 mod inspect;
 mod process;
+mod projects;
 use super::*;
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt};
 
@@ -695,11 +696,11 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 20);
         for t in &tools {
             let field = match t.name.as_ref() {
-                "create_cell" => "request_id",
-                "list_cells" | "preview_cell" => continue,
+                "create_cell" | "set_project" => "request_id",
+                "list_cells" | "list_projects" | "preview_cell" => continue,
                 "sandbox_status" | "exec_cell" | "delete_cell" | "start_cell" | "stop_cell"
                 | "download_file" | "upload_file" | "start_process" | "read_process"
                 | "send_process" | "stop_process" | "download_chunk" | "upload_chunk"
