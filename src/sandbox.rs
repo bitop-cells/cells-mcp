@@ -254,6 +254,9 @@ impl Session {
         if cell.id != target.cell_id || cell.generation != target.generation || cell.state != from {
             return Err(MISMATCH.into());
         }
+        if !start && self.multi() && cell.image == "ubuntu:24.04" {
+            self.quiesce(remote, &cell).await?;
+        }
         let key = job::key().map_err(|_| JOURNAL)?;
         let name = self.bound_name()?;
         self.record(

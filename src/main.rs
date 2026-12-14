@@ -149,7 +149,11 @@ impl Tools {
         #[cfg(feature = "sandbox")]
         if let Some(session) = &self.sandbox {
             if session.multi() {
-                return tools + Cells::compute_router();
+                return tools
+                    + Cells::compute_router()
+                    + Cells::process_tools()
+                    + Cells::binary_tools()
+                    + Cells::inspect_tools();
             }
             return tools + Cells::sandbox_router();
         }
@@ -314,6 +318,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(feature = "workspace")]
     let armed = tools.project.clone();
+    // A 48 KiB chunk alone occupies 64 KiB in canonical base64.
+    // Reserve space for JSON-RPC framing only on the compute launcher.
+    let line_limit = 64 * 1024;
+    #[cfg(feature = "sandbox")]
+    let line_limit = if tools.sandbox.as_ref().is_some_and(|s| s.multi()) {
+        72 * 1024
+    } else {
+        line_limit
+    };
     let tool_router = tools.router();
     let server = Cells {
         controller: controller.into(),
@@ -323,7 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         preview_slot: Semaphore::new(1),
     };
     let (rx, tx) = stdio_pipes();
-    let transport = AsyncRwTransport::new(rx, tx).with_max_line_length(65536);
+    let transport = AsyncRwTransport::new(rx, tx).with_max_line_length(line_limit);
     let result = server.serve(transport).await?.waiting().await;
     // EOF can drop a request handler while its guest is still running.
     #[cfg(feature = "workspace")]
