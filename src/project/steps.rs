@@ -412,6 +412,44 @@ mod tests {
         assert_eq!(step.log, "last");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn long_observation_survives_one_lost_probe_and_preserves_cleanup_time() {
+        for completes in [true, false] {
+            let mut keys = BTreeSet::new();
+            let mut step = sample();
+            let mut lost = false;
+            let start = Instant::now();
+            let budget = Budget::new(7200, Duration::from_secs(7200));
+            // Startup, upload and unpack share the script's original budget.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            let result = observe(&mut step, 0, "start", budget, None, |key, cmd| {
+                assert!(keys.insert(key));
+                assert_eq!(cmd.contains("sh -e"), keys.len() == 1);
+                let seconds = start.elapsed().as_secs();
+                assert!(seconds < 7170);
+                std::future::ready(if !lost && seconds >= 3600 {
+                    lost = true;
+                    Err(job::OperationError::Unavailable)
+                } else if completes && seconds >= 5400 {
+                    Ok(json!({"exit_code":0,"output":"exit 0\ndone"}))
+                } else {
+                    Ok(json!({"exit_code":0,"output":"pending\nchecking"}))
+                })
+            })
+            .await;
+            assert!(lost && keys.len() > 500);
+            if completes {
+                assert_eq!(result, Ok(()));
+                assert_eq!(step.exit_code, Some(0));
+                assert!((5400..5411).contains(&start.elapsed().as_secs()));
+            } else {
+                assert_eq!(result, Err(EXPIRED));
+                assert_eq!(step.exit_code, None);
+                assert_eq!(start.elapsed().as_secs(), 7170);
+            }
+        }
+    }
+
     #[test]
     fn one_final_probe_with_time_for_a_response() {
         let deadline = Instant::now() + Duration::from_secs(13);
