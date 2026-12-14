@@ -68,19 +68,85 @@ fn reject_unapproved_inputs_before_journaling() {
     let f = Fixture::new();
     let project = f.project();
     let mut input = request(&project);
-    let dir = project.validate(&input).unwrap();
+    let dir = project.validate(&input, false).unwrap();
     for bad in ["../a", "", &"A".repeat(32)] {
         assert!(project.task(bad).is_err());
     }
     input.resources.ttl = 3601;
-    assert!(project.validate(&input).is_err());
+    assert!(project.validate(&input, false).is_err());
+    // A controller claim alone never raises the limit of an ordinary plan.
+    assert!(project.validate(&input, true).is_err());
     input.resources.ttl = 300;
     input.resources.class = cells_core::preview::Class::Small;
-    assert!(project.validate(&input).is_err());
+    assert!(project.validate(&input, false).is_err());
     input = request(&project);
     input.plan_sha256 = hash(b"wrong");
-    assert!(project.validate(&input).is_err());
+    assert!(project.validate(&input, false).is_err());
     assert!(!dir.exists());
+}
+
+#[test]
+fn extended_lease_is_an_exact_opt_in_for_managed_tasks() {
+    let f = Fixture::new();
+    let legacy = f.project();
+    // Pinned bytes: an absent field must keep every previously approved digest.
+    let fixed = format!(
+        r#"{{"revision":"{}","sha256":"{}","runner":"builder","steps":["first.sh","second.sh"],"artifacts":["result.txt"]}}"#,
+        "1".repeat(40),
+        hash(b"source")
+    );
+    assert_eq!(serde_json::to_string(&legacy.manifest).unwrap(), fixed);
+    assert_eq!(legacy.digest(), hash(fixed.as_bytes()));
+    assert!(!legacy.manifest.extended());
+
+    let mut long = legacy.manifest.clone();
+    long.max_lease_seconds = Some(7200);
+    assert!(long.valid());
+    // The new field is appended last, after service_port.
+    let text = serde_json::to_string(&long).unwrap();
+    assert_eq!(
+        text,
+        format!("{},\"max_lease_seconds\":7200}}", &fixed[..fixed.len() - 1])
+    );
+    assert_ne!(long.digest(), legacy.digest());
+    let mut both = long.clone();
+    both.service_port = Some(8080);
+    assert!(!both.valid());
+    let both = serde_json::to_string(&both).unwrap();
+    assert!(both.find("service_port").unwrap() < both.find("max_lease_seconds").unwrap());
+    for bad in [0, 3600, 3601, 7199, 7201, 86400] {
+        long.max_lease_seconds = Some(bad);
+        assert!(!long.valid(), "{bad}");
+    }
+    assert!(serde_json::from_str::<Manifest>(&text.replace("7200", "\"7200\"")).is_err());
+
+    // Loading enforces the same rule on the launcher's project.json.
+    let write = |value: Value| {
+        fs::remove_file(f.0.join("project.json")).unwrap();
+        let mut plan: Value = serde_json::from_str(&fixed).unwrap();
+        plan["max_lease_seconds"] = value;
+        job::persist(&f.0, "project.json", plan.to_string().as_bytes()).unwrap();
+        Project::load(f.0.clone(), "builder")
+    };
+    assert!(write(json!(3600)).is_err());
+    let project = write(json!(7200)).unwrap();
+    assert_eq!(json!(project.info())["max_lease_seconds"], 7200);
+    let mut input = request(&project);
+    for (ttl, ok) in [
+        (15, true),
+        (3600, true),
+        (3601, true),
+        (7200, true),
+        (7201, false),
+    ] {
+        input.resources.ttl = ttl;
+        assert_eq!(project.validate(&input, true).is_ok(), ok, "{ttl}");
+        // The local tool refuses the plan whatever lease is requested.
+        assert!(project.validate(&input, false).is_err());
+    }
+    input.plan_sha256 = legacy.digest();
+    input.resources.ttl = 300;
+    assert!(project.validate(&input, true).is_err());
 }
 
 #[test]
@@ -88,7 +154,7 @@ fn concurrent_claim_is_unique_and_receipt_is_bound_to_the_plan() {
     let f = Fixture::new();
     let mut project = f.project();
     let input = request(&project);
-    let dir = project.validate(&input).unwrap();
+    let dir = project.validate(&input, false).unwrap();
     let plan = std::thread::scope(|s| {
         let run = || project.plan(&input, dir.clone(), None).ok();
         let a = s.spawn(run);

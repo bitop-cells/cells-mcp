@@ -230,8 +230,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let project = project::Project::configured(&principal)?;
         let cooperative = me["cooperative_cancel"] == true;
-        if project.info().manifest.service_port.is_some() && !cooperative {
+        let manifest = project.info().manifest;
+        if manifest.service_port.is_some() && !cooperative {
             return Err("Service plans require cooperative cancellation".into());
+        }
+        if manifest.extended() && !project::worker::extended_lease(&me) {
+            return Err(
+                "Extended-lease plans require a controller granting a 7200 second lease and cooperative cancellation"
+                    .into(),
+            );
         }
         return project::worker::run(controller, project, shutdown, cooperative).await;
     }
@@ -243,8 +250,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Project jobs require a controller with chunks-v1 file transfer".into());
         }
         let project = project::Project::load(PathBuf::from(dir), &principal)?;
-        if project.info().manifest.service_port.is_some() {
-            return Err("Private service plans require a controller task worker".into());
+        let manifest = project.info().manifest;
+        if manifest.service_port.is_some() || manifest.extended() {
+            return Err(
+                "Private service and extended-lease plans require a controller task worker".into(),
+            );
         }
         Tools {
             project: Some(project),

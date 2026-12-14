@@ -94,14 +94,23 @@ fn next_probe(now: Instant, deadline: Instant, poll: u32) -> Option<Instant> {
 const FAILED: &str = "Unconfirmed script result";
 const EXPIRED: &str = "Step deadline reached. Stopped polling and requested Cell cleanup.";
 
-pub(super) fn configured(value: Option<std::ffi::OsString>) -> io::Result<Option<Duration>> {
+// The ceiling is the plan's lease limit, so only the long-plan worker
+// accepts a step longer than an hour. The lease still bounds every step.
+pub(super) fn configured(
+    value: Option<std::ffi::OsString>,
+    lease_limit: u32,
+) -> io::Result<Option<Duration>> {
     value
         .map(|v| {
             v.to_str()
                 .and_then(|s| s.parse::<u64>().ok())
-                .filter(|s| (11..=3600).contains(s))
+                .filter(|s| (11..=u64::from(lease_limit)).contains(s))
                 .map(Duration::from_secs)
-                .ok_or_else(|| io::Error::other("Expected CELLS_TASK_STEP_SECONDS from 11 to 3600"))
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "Expected CELLS_TASK_STEP_SECONDS from 11 to {lease_limit}"
+                    ))
+                })
         })
         .transpose()
 }
@@ -443,13 +452,21 @@ mod tests {
             parse(&json!({"exit_code":0,"output":"exit 23\nlast"})),
             Some((Some(23), "last"))
         );
-        assert!(configured(None).unwrap().is_none());
-        for s in ["", "10", "3601", "1h"] {
-            assert!(configured(Some(s.into())).is_err());
+        assert!(configured(None, 3600).unwrap().is_none());
+        for s in ["", "10", "3601", "7200", "1h"] {
+            assert!(configured(Some(s.into()), 3600).is_err());
         }
         assert_eq!(
-            configured(Some("300".into())).unwrap(),
+            configured(Some("300".into()), 3600).unwrap(),
             Some(Duration::from_secs(300))
         );
+        // Only the long-plan worker passes the larger ceiling.
+        assert_eq!(
+            configured(Some("7200".into()), 7200).unwrap(),
+            Some(Duration::from_secs(7200))
+        );
+        for s in ["10", "7201", "86400"] {
+            assert!(configured(Some(s.into()), 7200).is_err());
+        }
     }
 }

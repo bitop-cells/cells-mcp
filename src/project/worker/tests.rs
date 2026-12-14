@@ -262,3 +262,39 @@ fn invalid_or_conflicting_claim_never_replaces_a_pending_receipt() {
     );
     assert!(!project.task(&id).unwrap().exists());
 }
+
+#[test]
+fn extended_claims_need_the_plan_and_both_controller_grants() {
+    let f = Fixture::new();
+    let mut project = f.project();
+    let digest = project.digest();
+    // Ordinary workers keep the exact legacy claim body.
+    assert_eq!(claim_body(&project, false), json!({"plan_sha256":digest}));
+    assert_eq!(
+        claim_body(&project, true),
+        json!({"plan_sha256":digest,"cooperative":true})
+    );
+    project.manifest.max_lease_seconds = Some(7200);
+    let digest = project.digest();
+    assert_eq!(
+        claim_body(&project, true),
+        json!({"plan_sha256":digest,"cooperative":true,"extended_lease":true})
+    );
+    assert!(claim_body(&project, false).get("extended_lease").is_none());
+
+    let mut me = json!({"max_lease_seconds":7200,"cooperative_cancel":true});
+    assert!(extended_lease(&me));
+    for (field, value) in [
+        ("max_lease_seconds", json!(3600)),
+        ("max_lease_seconds", json!(7201)),
+        ("max_lease_seconds", json!("7200")),
+        ("max_lease_seconds", Value::Null),
+        ("cooperative_cancel", json!(false)),
+        ("cooperative_cancel", Value::Null),
+    ] {
+        let old = me[field].take();
+        me[field] = value;
+        assert!(!extended_lease(&me), "{field}");
+        me[field] = old;
+    }
+}

@@ -21,6 +21,9 @@ use std::{
 };
 use transfer::{LIMIT, hash};
 
+const LEASE_LIMIT: u32 = 3600;
+pub(super) const EXTENDED_LEASE: u32 = 7200;
+
 #[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
@@ -34,6 +37,10 @@ pub(super) struct Manifest {
     /// Optional task-only private HTTP service. Only a single GET / on 8080 is supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) service_port: Option<u16>,
+    /// Optional approved lease ceiling. Only 7200 on an offline controller-managed task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 7200, max = 7200))]
+    pub(super) max_lease_seconds: Option<u32>,
 }
 
 impl Manifest {
@@ -41,9 +48,20 @@ impl Manifest {
         hash(&serde_json::to_vec(self).expect("serializable manifest"))
     }
 
+    /// Largest lease a controller-managed task may request under this plan.
+    pub(super) fn lease_limit(&self) -> u32 {
+        self.max_lease_seconds.unwrap_or(LEASE_LIMIT)
+    }
+
+    pub(super) fn extended(&self) -> bool {
+        self.max_lease_seconds.is_some()
+    }
+
     fn valid(&self) -> bool {
-        matches!(self.service_port, None | Some(8080))
-            && label(&self.runner)
+        matches!(
+            (self.service_port, self.max_lease_seconds),
+            (None | Some(8080), None) | (None, Some(EXTENDED_LEASE))
+        ) && label(&self.runner)
             && self.runner != "operator"
             && hex(&self.sha256, 64)
             && (hex(&self.revision, 40) || hex(&self.revision, 64))
@@ -92,7 +110,8 @@ struct Run {
     #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
     /// Approved plan digest binding source, runner, scripts and artifacts.
     plan_sha256: String,
-    /// Choose nano or micro, busybox or ubuntu, 15–3600 seconds.
+    /// Choose nano or micro, busybox or ubuntu, 15–3600 seconds. Only an
+    /// approved plan with max_lease_seconds raises the lease limit to that value.
     #[schemars(schema_with = "runner_schema")]
     resources: Preview,
 }
@@ -206,13 +225,14 @@ fn optional_json(path: &Path, max: usize) -> io::Result<Option<Value>> {
 }
 
 impl Run {
-    fn validate(&self, digest: &str) -> Result<(), String> {
+    // The caller derives the limit from the approved plan, never from the request.
+    fn validate(&self, digest: &str, lease_limit: u32) -> Result<(), String> {
         let spec = self.resources.launch().map_err(str::to_string)?;
         if self.plan_sha256 != digest
             || spec.resources.vcpu > 1
             || spec.resources.memory_mib > 1024
             || spec.resources.scratch_gib > 4
-            || self.resources.ttl > 3600
+            || self.resources.ttl > lease_limit.min(EXTENDED_LEASE)
         {
             return Err("Project digest or runner resources rejected".into());
         }
@@ -319,8 +339,18 @@ impl Project {
         })
     }
 
-    fn validate(&self, input: &Run) -> Result<PathBuf, String> {
-        input.validate(&self.digest())?;
+    // Only a controller claim can use an extended plan. The local tool
+    // refuses one outright and otherwise keeps the ordinary limit.
+    fn validate(&self, input: &Run, managed: bool) -> Result<PathBuf, String> {
+        if !managed && self.manifest.extended() {
+            return Err("Extended-lease plans require a controller task worker".into());
+        }
+        let limit = if managed {
+            self.manifest.lease_limit()
+        } else {
+            LEASE_LIMIT
+        };
+        input.validate(&self.digest(), limit)?;
         self.task(&input.task_id)
     }
 
@@ -530,7 +560,7 @@ impl Project {
         input: Run,
         claim: Option<&worker::Active>,
     ) -> Result<Json<Report>, String> {
-        let dir = self.validate(&input)?;
+        let dir = self.validate(&input, claim.is_some())?;
         let project = self.clone();
         let claim_id = claim.map(|c| c.claim_id.clone());
         let (plan, input) = tokio::task::spawn_blocking(move || {

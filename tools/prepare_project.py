@@ -105,7 +105,19 @@ def archive(repo, revision, selected, steps, *, app=None):
     return commit, stream.getvalue()
 
 
-def prepare(repo, revision, runner, out, include, step, artifact, *, app=None, service_port=None):
+def prepare(
+    repo,
+    revision,
+    runner,
+    out,
+    include,
+    step,
+    artifact,
+    *,
+    app=None,
+    service_port=None,
+    max_lease_seconds=None,
+):
     check(
         runner != "operator" and re.fullmatch(r"[a-z][a-z0-9-]{0,31}(?<!-)", runner),
         "Invalid runner",
@@ -136,6 +148,11 @@ def prepare(repo, revision, runner, out, include, step, artifact, *, app=None, s
     if service_port is not None:
         check(service_port == 8080, "Only a private HTTP service on 8080 is supported")
         manifest["service_port"] = service_port
+    # Appended last and omitted when absent, so earlier plan digests are unchanged.
+    if max_lease_seconds is not None:
+        check(max_lease_seconds == 7200, "Only a 7200 second lease limit is supported")
+        check(service_port is None, "An extended lease excludes a private service")
+        manifest["max_lease_seconds"] = max_lease_seconds
     out.mkdir(mode=0o700)
     for name, data in [
         ("source.tar.gz", source),
@@ -153,6 +170,7 @@ if __name__ == "__main__":
     for key in ("repo", "revision", "runner"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--service-port", type=int, choices=[8080])
+    parser.add_argument("--max-lease-seconds", type=int, choices=[7200])
     parser.add_argument("--out", required=True, type=Path)
     for key in ("include", "step", "artifact"):
         parser.add_argument("--" + key, required=True, action="append")

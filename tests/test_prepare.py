@@ -74,3 +74,24 @@ class Snapshot(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pack("invalid", service_port=8081)
         self.assertFalse((self.root / "invalid").exists())
+
+    def test_extended_lease_opt_in(self):
+        regular = self.pack("offline")
+        self.assertNotIn("max_lease_seconds", regular)
+        stored = (self.root / "offline/project.json").read_text()
+        self.assertNotIn("max_lease_seconds", stored)
+        long = self.pack("long", max_lease_seconds=7200)
+        self.assertEqual(long, dict(regular, max_lease_seconds=7200))
+        self.assertEqual(list(long)[-1], "max_lease_seconds")
+        self.assertEqual(
+            (self.root / "long/project.json").read_text(),
+            stored[:-1] + ', "max_lease_seconds": 7200}',
+        )
+        for name, options in [
+            ("short", dict(max_lease_seconds=3600)),
+            ("large", dict(max_lease_seconds=7201)),
+            ("both", dict(max_lease_seconds=7200, service_port=8080)),
+        ]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.pack(name, **options)
+            self.assertFalse((self.root / name).exists())

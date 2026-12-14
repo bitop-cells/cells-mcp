@@ -259,6 +259,23 @@ The setting applies to controller-managed tasks with a lease of at least 45 seco
 Shorter leases retain the single-command path. It cannot be set by
 a submitter. The local project tool retains the 10-second limit.
 
+### Extended lease for one approved plan
+
+`tools/prepare_project.py --max-lease-seconds 7200` adds
+`max_lease_seconds` to the manifest and plan digest. The only accepted
+value is 7200. It cannot be combined with `--service-port`. Plans
+without the field keep their digest and the 3600-second limit.
+
+Only the controller-managed, network-disabled task path accepts such a
+plan. The local project tool refuses it. `task-worker` starts only if
+`/v1/me` reports `max_lease_seconds` 7200 and `cooperative_cancel`. It
+then adds `extended_lease: true` to its cooperative claim. The submitter
+sees the field in `cell_task_info` and may request a lease of up to 7200
+seconds. On this worker `CELLS_TASK_STEP_SECONDS` may be 11–7200.
+
+The lease is never extended. The same 30-second cleanup reserve, step
+deadline and host-enforced lease apply.
+
 The extended worker starts each reviewed script once with its standard
 streams detached from the serial console. The guest publishes the exit
 status by renaming a completed file. Short probes read that status and

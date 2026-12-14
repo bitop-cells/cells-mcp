@@ -249,6 +249,23 @@ impl Pending {
     }
 }
 
+// Both grants must come from the authenticated account. A missing or
+// different limit never falls back to the ordinary lease.
+pub(crate) fn extended_lease(me: &Value) -> bool {
+    me["max_lease_seconds"] == EXTENDED_LEASE && me["cooperative_cancel"] == true
+}
+
+fn claim_body(project: &Project, cooperative: bool) -> Value {
+    let mut body = json!({"plan_sha256":project.digest()});
+    if cooperative {
+        body["cooperative"] = json!(true);
+    }
+    if cooperative && project.manifest.extended() {
+        body["extended_lease"] = json!(true);
+    }
+    body
+}
+
 fn acknowledge(project: &Project) -> io::Result<()> {
     fs::remove_file(project.dir.join(PENDING))?;
     fs::File::open(&project.dir)?.sync_all()
@@ -296,7 +313,13 @@ pub(crate) async fn run(
     mut shutdown: Shutdown,
     cooperative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    project.step_limit = steps::configured(env::var_os("CELLS_TASK_STEP_SECONDS"))?;
+    if project.manifest.extended() && !cooperative {
+        return Err("Extended-lease plans require cooperative cancellation".into());
+    }
+    project.step_limit = steps::configured(
+        env::var_os("CELLS_TASK_STEP_SECONDS"),
+        project.manifest.lease_limit(),
+    )?;
     let state = service::state_dir();
     if let Some(dir) = &state {
         service::prepare(dir, &project.dir)?;
@@ -308,10 +331,7 @@ pub(crate) async fn run(
     if let Some(pending) = Pending::restore(&project)? {
         pending.finish(&project, &controller).await?;
     }
-    let mut body = json!({"plan_sha256":project.digest()});
-    if cooperative {
-        body["cooperative"] = json!(true);
-    }
+    let body = claim_body(&project, cooperative);
     let mut interval = 0;
     loop {
         // Never cancel a claim request or an active job. Drain it through

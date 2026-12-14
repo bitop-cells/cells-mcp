@@ -394,7 +394,7 @@ impl Submitter {
     }
 
     #[tool(
-        description = "Queue one approved project on the controller. Save a fresh 32-character lowercase hex task_id and use plan_sha256 from cell_task_info. Only nano or micro and a 15–3600 second lease are allowed. Execution continues independently. After a lost reply check cell_task_status with that ID.",
+        description = "Queue one approved project on the controller. Save a fresh 32-character lowercase hex task_id and use plan_sha256 from cell_task_info. Only nano or micro and a 15–3600 second lease are allowed, unless cell_task_info shows max_lease_seconds. Execution continues independently. After a lost reply check cell_task_status with that ID.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -406,7 +406,7 @@ impl Submitter {
         &self,
         Parameters(input): Parameters<Run>,
     ) -> Result<Json<Detail>, String> {
-        input.validate(&self.plan.plan_sha256)?;
+        input.validate(&self.plan.plan_sha256, self.plan.manifest.lease_limit())?;
         self.change(&input.task_id, "/v1/tasks", json!(input)).await
     }
 
@@ -524,6 +524,16 @@ fn routes(plan: &Approved) -> ToolRouter<Submitter> {
     if plan.manifest.service_port != Some(8080) {
         router.remove_route("fetch_task_service");
     }
+    // Discovery advertises the larger lease only for the approved long plan.
+    if let Some(limit) = plan.manifest.max_lease_seconds
+        && let Some(route) = router.map.get_mut("submit_cell_task")
+    {
+        let mut schema = Value::Object(route.attr.input_schema.as_ref().clone());
+        schema["properties"]["resources"]["properties"]["ttl"]["maximum"] = json!(limit);
+        if let Value::Object(schema) = schema {
+            route.attr.input_schema = Arc::new(schema);
+        }
+    }
     router
 }
 
@@ -560,6 +570,7 @@ mod tests {
             steps: vec!["test.sh".into()],
             artifacts: vec!["out.txt".into()],
             service_port: None,
+            max_lease_seconds: None,
         };
         let mut input = json!(plan);
         input["plan_sha256"] = json!(plan.digest());
@@ -663,7 +674,7 @@ mod tests {
         assert!(
             serde_json::from_value::<Run>(input.clone())
                 .unwrap()
-                .validate(&"a".repeat(64))
+                .validate(&"a".repeat(64), 3600)
                 .is_ok()
         );
         input["agent"] = json!("bot");
@@ -787,7 +798,91 @@ mod tests {
             ("nano", 14, false),
         ] {
             let request:Run=serde_json::from_value(json!({"task_id":"1".repeat(32),"plan_sha256":"a".repeat(64),"resources":{"class":class,"image":"ubuntu","ttl":ttl}})).unwrap();
-            assert_eq!(request.validate(&"a".repeat(64)).is_ok(), ok);
+            assert_eq!(request.validate(&"a".repeat(64), 3600).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn only_the_approved_long_plan_raises_the_lease_limit() {
+        let ttl = |tools: &[rmcp::model::Tool]| {
+            let submit = tools.iter().find(|t| t.name == "submit_cell_task").unwrap();
+            json!(submit.input_schema)["properties"]["resources"]["properties"]["ttl"].clone()
+        };
+        let run = |ttl: u32| -> Run {
+            serde_json::from_value(
+                json!({"task_id":"1".repeat(32),"plan_sha256":"a".repeat(64),
+                "resources":{"class":"micro","image":"ubuntu","ttl":ttl}}),
+            )
+            .unwrap()
+        };
+        let mut me = account();
+        let plain = approved(&me, "bot").unwrap();
+        // A legacy plan serializes, hashes and advertises exactly as before.
+        assert!(me["task_plan"].get("max_lease_seconds").is_none());
+        assert_eq!(json!(plain), me["task_plan"]);
+        assert_eq!(plain.manifest.lease_limit(), 3600);
+        assert_eq!(ttl(&routes(&plain).list_all())["maximum"], 3600);
+
+        let mut long = plain.clone();
+        long.manifest.max_lease_seconds = Some(7200);
+        long.plan_sha256 = long.manifest.digest();
+        assert_ne!(long.plan_sha256, plain.plan_sha256);
+        // An unapproved field cannot keep the legacy digest.
+        me["task_plan"]["max_lease_seconds"] = json!(7200);
+        assert!(approved(&me, "bot").is_none());
+        me["task_plan"]["plan_sha256"] = json!(long.plan_sha256);
+        let long = approved(&me, "bot").unwrap();
+        assert_eq!(json!(long)["max_lease_seconds"], 7200);
+        let limits = ttl(&routes(&long).list_all());
+        assert_eq!(limits["maximum"], 7200);
+        assert_eq!(limits["minimum"], 15);
+        assert_eq!(routes(&long).list_all().len(), 5);
+        for (seconds, ordinary, extended) in [
+            (15, true, true),
+            (3600, true, true),
+            (3601, false, true),
+            (7200, false, true),
+            (7201, false, false),
+        ] {
+            let request = run(seconds);
+            let digest = "a".repeat(64);
+            assert_eq!(
+                request
+                    .validate(&digest, plain.manifest.lease_limit())
+                    .is_ok(),
+                ordinary
+            );
+            assert_eq!(
+                request
+                    .validate(&digest, long.manifest.lease_limit())
+                    .is_ok(),
+                extended
+            );
+        }
+        // A caller can never raise the ceiling past the approved value.
+        assert!(run(7201).validate(&"a".repeat(64), 86400).is_err());
+        for (value, port) in [
+            (json!(3600), Value::Null),
+            (json!(7201), Value::Null),
+            (json!(0), Value::Null),
+            (json!("7200"), Value::Null),
+            (json!(7200), json!(8080)),
+        ] {
+            let mut bad = long.clone();
+            let mut plan = json!(bad.manifest);
+            plan["max_lease_seconds"] = value;
+            if !port.is_null() {
+                plan["service_port"] = port;
+            }
+            let Ok(manifest) = serde_json::from_value::<Manifest>(plan.clone()) else {
+                continue;
+            };
+            bad.manifest = manifest;
+            let mut account = me.clone();
+            plan["plan_sha256"] = json!(bad.manifest.digest());
+            plan["project"] = json!("test-project");
+            account["task_plan"] = plan;
+            assert!(approved(&account, "bot").is_none());
         }
     }
 
