@@ -234,13 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if manifest.service_port.is_some() && !cooperative {
             return Err("Service plans require cooperative cancellation".into());
         }
-        if manifest.extended() && !project::worker::extended_lease(&me) {
-            return Err(
-                "Extended-lease plans require a controller granting a 7200 second lease and cooperative cancellation"
-                    .into(),
-            );
-        }
-        return project::worker::run(controller, project, shutdown, cooperative).await;
+        return project::worker::run(controller, project, shutdown, &me).await;
     }
     debug_assert_eq!(launch, Mode::Local);
     let tools = Tools::from_env();

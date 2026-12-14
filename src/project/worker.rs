@@ -251,7 +251,7 @@ impl Pending {
 
 // Both grants must come from the authenticated account. A missing or
 // different limit never falls back to the ordinary lease.
-pub(crate) fn extended_lease(me: &Value) -> bool {
+fn extended_lease(me: &Value) -> bool {
     me["max_lease_seconds"] == EXTENDED_LEASE && me["cooperative_cancel"] == true
 }
 
@@ -307,15 +307,31 @@ fn record_claim(project: &Project, task: Value) -> io::Result<(Claim, Pending)> 
     Ok((claim, pending))
 }
 
+// Expiry withholds the extended capability on /me. Finish an existing
+// claim under its saved identity before checking eligibility for new work.
+async fn recover_and_prepare<F: Future<Output = io::Result<()>>>(
+    project: &Project,
+    me: &Value,
+    finish: impl FnOnce(Pending) -> F,
+) -> io::Result<Value> {
+    if let Some(pending) = Pending::restore(project)? {
+        finish(pending).await?;
+    }
+    if project.manifest.extended() && !extended_lease(me) {
+        return Err(io::Error::other(
+            "Extended-lease plans require a controller granting a 7200 second lease and cooperative cancellation",
+        ));
+    }
+    Ok(claim_body(project, me["cooperative_cancel"] == true))
+}
+
 pub(crate) async fn run(
     remote: Remote,
     mut project: Project,
     mut shutdown: Shutdown,
-    cooperative: bool,
+    me: &Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if project.manifest.extended() && !cooperative {
-        return Err("Extended-lease plans require cooperative cancellation".into());
-    }
+    let cooperative = me["cooperative_cancel"] == true;
     project.step_limit = steps::configured(
         env::var_os("CELLS_TASK_STEP_SECONDS"),
         project.manifest.lease_limit(),
@@ -328,10 +344,11 @@ pub(crate) async fn run(
     let _lock = acquire(&project)?;
     let health = state.as_deref().map(service::Health::start).transpose()?;
     let controller = Arc::new(remote);
-    if let Some(pending) = Pending::restore(&project)? {
-        pending.finish(&project, &controller).await?;
-    }
-    let body = claim_body(&project, cooperative);
+    let body = recover_and_prepare(&project, me, |pending| {
+        let (project, controller) = (&project, &controller);
+        async move { pending.finish(project, controller).await }
+    })
+    .await?;
     let mut interval = 0;
     loop {
         // Never cancel a claim request or an active job. Drain it through

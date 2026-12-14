@@ -298,3 +298,35 @@ fn extended_claims_need_the_plan_and_both_controller_grants() {
         me[field] = old;
     }
 }
+
+#[tokio::test]
+async fn expired_extended_grant_can_settle_a_saved_claim_but_cannot_claim_again() {
+    let f = Fixture::new();
+    let mut project = f.project();
+    project.manifest.max_lease_seconds = Some(7200);
+    let input = request(&project);
+    let pending = Pending {
+        task_id: input.task_id,
+        plan_sha256: project.digest(),
+        claim_id: "2".repeat(32),
+    };
+    job::persist(
+        &project.dir,
+        PENDING,
+        &serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+    let me = json!({"task_worker":true, "cooperative_cancel":true});
+    let result = recover_and_prepare(&project, &me, |saved| {
+        assert_eq!(saved.claim_id, pending.claim_id);
+        std::future::ready(acknowledge(&project))
+    })
+    .await;
+    assert!(result.is_err());
+    assert!(Pending::restore(&project).unwrap().is_none());
+    assert!(
+        recover_and_prepare(&project, &me, |_| async { panic!("no replay") })
+            .await
+            .is_err()
+    );
+}
