@@ -69,13 +69,13 @@ even from another directory.
    status after any interrupted transition. Never infer deletion from a
    failed read. Check unit and disk receipts.
 6. Multi-Cell compute mode also exposes `list_projects`, `set_project`,
-   `list_project_connections`, `connect_project` and `disconnect_project`
-   (23 tools in total, listed even for unsupported accounts and refused when
-   unauthorized). Every project call verifies a fresh `/v1/me` response for
-   the dedicated compute runner with `compute_projects: true`; `list_projects`
-   and `set_project` also check all member Cell IDs against the runner's
-   current verified inventory. There is no owner input; the controller binds
-   the namespace to the authenticated runner.
+   `list_project_connections`, `list_project_streams`, `connect_project` and
+   `disconnect_project` (24 tools in total, listed even for unsupported
+   accounts and refused when unauthorized). Every project call verifies a
+   fresh `/v1/me` response for the dedicated compute runner with
+   `compute_projects: true`; `list_projects` and `set_project` also check all
+   member Cell IDs against the runner's current verified inventory. There is no
+   owner input; the controller binds the namespace to the authenticated runner.
    - `list_projects` takes `{}` and reads active projects from
      `GET /v1/compute/projects`.
    - `set_project` takes a fresh 32-character lowercase hex `request_id`,
@@ -98,8 +98,9 @@ even from another directory.
      and latest observed `revision` if another change is needed.
 7. Opening same-worker project connections with `connect_project` requires
    both `compute_network: "project"` and `compute_projects: true` in `/v1/me`.
-   A linked runner may still use `list_project_connections` and
-   `disconnect_project` after its network approval is withdrawn:
+   A linked runner may still use `list_project_connections`,
+   `list_project_streams` and `disconnect_project` after its network approval
+   is withdrawn:
    - `list_project_connections` is read-only, takes `{}` (rejecting unknown
      inputs), verifies fresh `/v1/me` `compute_projects: true` runner identity
      without requiring `compute_network: "project"` or currently assigned
@@ -111,8 +112,26 @@ even from another directory.
      fresh Unix DB `observed_at`, `expires_at` 1–300 seconds after
      `observed_at`, valid labels, revisions and unique directed rules, and no
      extra fields). `state` (`"confirmed"` or `"unconfirmed"`) reports the
-     open receipt only, not live worker or guest process status. It performs
-     no automatic writes, withdrawals or retries.
+     open controller receipt only, not live worker, guest process status or
+     open stream counts (use `list_project_streams` for live stream counts). It
+     performs no automatic writes, withdrawals or retries.
+   - `list_project_streams` is read-only, takes `{}` (rejecting unknown
+     inputs), verifies fresh `/v1/me` `compute_projects: true` runner identity
+     without requiring `compute_network: "project"`, and sends an empty-body
+     `GET /v1/compute/streams` with no query string, idempotency key, journal
+     write or retries. It strictly validates the response
+     `{observed_at, projects: [{name, revision, expires_at, rules: [{from, to, port, open}]}]}`
+     (at most 8 unique projects sorted by `name`, fresh Unix `observed_at`
+     within ±5 seconds, `expires_at` 1–300 seconds after `observed_at`, 1–32
+     unique valid directed rules and at most 8 distinct member labels per
+     project, no extra fields, and required `open` on every rule). Unlike
+     `list_project_connections` (open receipts only), `list_project_streams`
+     reports point-in-time live established TCP stream counts per rule,
+     excluding pending handshakes and DNS: either an integer `0..=10` (with
+     totals at most 10 per source and 16 per project) or explicit `null` when
+     unknown (unsupported path, missing or stale worker, withdrawn approval,
+     unconfirmed grant or incomplete data). Within any single project, all
+     rules report known counts or all report `null`.
    - `connect_project` and `disconnect_project` verify the fresh account,
      prior `/v1/sandboxes` inventory and exact existing project revision from
      `GET /v1/compute/projects` (requiring every member of that project to be

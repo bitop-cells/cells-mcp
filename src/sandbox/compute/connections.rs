@@ -351,7 +351,7 @@ impl Session {
 impl Cells {
     #[tool(
         name = "list_project_connections",
-        description = "List this dedicated runner's unclosed, unexpired same-worker project connection grants (without any 5-second margin), sorted by project name, with the controller database timestamp observed_at. Requires fresh /v1/me compute_projects: true identity (remains available even after compute_network: \"project\" approval is withdrawn, or after member release or status changes, so active grants can be discovered and withdrawn with disconnect_project). State (\"confirmed\" or \"unconfirmed\") reflects the open receipt only, not live worker or guest process status. Read-only; no automatic writes or retries.",
+        description = "List this dedicated runner's unclosed, unexpired same-worker project connection grants (without any 5-second margin), sorted by project name, with the controller database timestamp observed_at. Requires fresh /v1/me compute_projects: true identity (remains available even after compute_network: \"project\" approval is withdrawn, or after member release or status changes, so active grants can be discovered and withdrawn with disconnect_project). State (\"confirmed\" or \"unconfirmed\") reflects the open receipt only, not live worker or guest process status or open stream counts (use list_project_streams for point-in-time live established stream counts). Read-only; no automatic writes or retries.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1493,7 +1493,7 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(compute_tools.len(), 23);
+        assert_eq!(compute_tools.len(), 24);
 
         let list = compute_tools
             .iter()

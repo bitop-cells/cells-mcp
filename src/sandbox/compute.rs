@@ -5,6 +5,7 @@ mod connections;
 mod inspect;
 mod process;
 mod projects;
+mod streams;
 use super::*;
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt};
 
@@ -750,13 +751,17 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         for t in &tools {
             let field = match t.name.as_ref() {
                 "create_cell" | "set_project" | "connect_project" | "disconnect_project" => {
                     "request_id"
                 }
-                "list_cells" | "list_projects" | "list_project_connections" | "preview_cell" => {
+                "list_cells"
+                | "list_projects"
+                | "list_project_connections"
+                | "list_project_streams"
+                | "preview_cell" => {
                     continue;
                 }
                 "sandbox_status" | "exec_cell" | "delete_cell" | "start_cell" | "stop_cell"
