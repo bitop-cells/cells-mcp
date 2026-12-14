@@ -2,15 +2,14 @@
 //! members of an existing compute project. No external access or auto-renewal.
 use super::*;
 use cells_core::project::{
-    Project, Projects, label as project_label,
-    network::{MAX_RULES, MAX_SECONDS, Rule, valid_rules},
+    Project, Projects,
+    network::{ConnectionAction, ConnectionRequest, Rule, valid_rules},
 };
 use hyper::StatusCode;
 use std::collections::BTreeSet;
 
 const CONNECTIONS_PATH: &str = "/v1/compute/connections";
-const MIN_SECONDS: u64 = 5;
-const MAX_REVISION: u64 = (1 << 53) - 1;
+
 const CONNECTIONS_DISABLED: &str =
     "Project connections require compute_network: project and compute_projects for this runner";
 const CONNECTION_INPUT: &str = "Expected a 32-character lowercase hex request_id, valid project label, positive revision, 5-300 seconds and 1-32 unique directed TCP rules between distinct members on nonprivileged ports >= 1024 excluding 3128";
@@ -55,15 +54,6 @@ struct DisconnectProject {
     revision: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ConnectionRequest {
-    name: String,
-    revision: u64,
-    seconds: u64,
-    rules: Vec<Rule>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ConnectionState {
@@ -75,33 +65,6 @@ struct ConnectionState {
     rules: Vec<Rule>,
 }
 
-fn static_rules_valid(rules: &[Rule]) -> bool {
-    if rules.is_empty() || rules.len() > MAX_RULES {
-        return false;
-    }
-    let mut unique = BTreeSet::new();
-    rules.iter().all(|r| {
-        project_label(&r.from)
-            && project_label(&r.to)
-            && r.from != r.to
-            && r.port >= 1024
-            && r.port != 3128
-            && unique.insert(r)
-    })
-}
-
-impl ConnectionRequest {
-    fn valid_wire(&self) -> bool {
-        if !project_label(&self.name) || !(1..=MAX_REVISION).contains(&self.revision) {
-            return false;
-        }
-        if self.seconds == 0 {
-            return self.rules.is_empty();
-        }
-        (MIN_SECONDS..=MAX_SECONDS).contains(&self.seconds) && static_rules_valid(&self.rules)
-    }
-}
-
 impl ConnectProject {
     fn validate(self) -> Result<(String, ConnectionRequest), String> {
         let wire = ConnectionRequest {
@@ -110,7 +73,7 @@ impl ConnectProject {
             seconds: self.seconds,
             rules: self.rules,
         };
-        if !key_valid(&self.request_id) || wire.seconds == 0 || !wire.valid_wire() {
+        if !key_valid(&self.request_id) || wire.action() != Some(ConnectionAction::Open) {
             return Err(CONNECTION_INPUT.into());
         }
         Ok((self.request_id, wire))
@@ -125,7 +88,7 @@ impl DisconnectProject {
             seconds: 0,
             rules: Vec::new(),
         };
-        if !key_valid(&self.request_id) || !wire.valid_wire() {
+        if !key_valid(&self.request_id) || wire.action() != Some(ConnectionAction::Withdraw) {
             return Err(DISCONNECT_INPUT.into());
         }
         Ok((self.request_id, wire))
@@ -160,7 +123,7 @@ fn post_connections_request(
     key: &str,
     wire: &ConnectionRequest,
 ) -> Result<Request<Full<Bytes>>, String> {
-    if !key_valid(key) || !wire.valid_wire() {
+    if !key_valid(key) || wire.action().is_none() {
         return Err(CONNECTION_INPUT.into());
     }
     let body = serde_json::to_vec(wire).map_err(|_| CONNECTION_INPUT)?;
@@ -239,13 +202,15 @@ impl Session {
     async fn authorize_connections(
         &self,
         remote: &Remote,
-        closing: bool,
+        action: ConnectionAction,
     ) -> Result<(Inventory, Projects), String> {
         if !self.multi() {
             return Err(MISMATCH.into());
         }
         let me = self.authorize(remote).await?;
-        if !self.allows_projects(&me) || (!closing && !self.allows_project_network(&me)) {
+        if !self.allows_projects(&me)
+            || (action == ConnectionAction::Open && !self.allows_project_network(&me))
+        {
             return Err(CONNECTIONS_DISABLED.into());
         }
         let inventory = Inventory::parse(read(remote, "/v1/sandboxes").await?)?;
@@ -286,22 +251,8 @@ impl Cells {
         &self,
         Parameters(input): Parameters<ConnectProject>,
     ) -> Result<Json<ConnectionState>, String> {
-        let session = self.sandbox()?;
         let (request_id, wire) = input.validate()?;
-        let _lock = session.lock()?;
-        let (inventory, projects) = session
-            .authorize_connections(&self.controller, false)
-            .await?;
-        let project = find_verified_project(&projects, &inventory, &wire.name, wire.revision)?;
-        if !valid_rules(project, &wire.rules) {
-            return Err(CONNECTION_RULES.into());
-        }
-        let key = connection_key(&session.runner, &request_id);
-        session.record_connection_intent(&key, &wire)?;
-        let req = post_connections_request(&key, &wire)?;
-        let reply = self.controller.send(req, 15).await.map_err(post_error)?;
-        let now = now_secs()?;
-        verify_connection_reply(reply, &wire, project, now).map(Json)
+        self.change_connection(request_id, wire).await
     }
 
     #[tool(
@@ -318,13 +269,27 @@ impl Cells {
         &self,
         Parameters(input): Parameters<DisconnectProject>,
     ) -> Result<Json<ConnectionState>, String> {
-        let session = self.sandbox()?;
         let (request_id, wire) = input.validate()?;
+        self.change_connection(request_id, wire).await
+    }
+}
+
+impl Cells {
+    async fn change_connection(
+        &self,
+        request_id: String,
+        wire: ConnectionRequest,
+    ) -> Result<Json<ConnectionState>, String> {
+        let session = self.sandbox()?;
+        let action = wire.action().ok_or(CONNECTION_INPUT)?;
         let _lock = session.lock()?;
         let (inventory, projects) = session
-            .authorize_connections(&self.controller, true)
+            .authorize_connections(&self.controller, action)
             .await?;
         let project = find_verified_project(&projects, &inventory, &wire.name, wire.revision)?;
+        if action == ConnectionAction::Open && !valid_rules(project, &wire.rules) {
+            return Err(CONNECTION_RULES.into());
+        }
         let key = connection_key(&session.runner, &request_id);
         session.record_connection_intent(&key, &wire)?;
         let req = post_connections_request(&key, &wire)?;
@@ -336,6 +301,7 @@ impl Cells {
 
 #[cfg(test)]
 mod tests {
+    const MAX_REVISION: u64 = (1 << 53) - 1;
     use super::*;
     use cells_core::project::Member;
     use http_body_util::BodyExt;
