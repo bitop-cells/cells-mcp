@@ -854,7 +854,7 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(compute_tools.len(), 22);
+        assert_eq!(compute_tools.len(), 23);
 
         let list = compute_tools
             .iter()

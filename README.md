@@ -69,12 +69,13 @@ even from another directory.
    status after any interrupted transition. Never infer deletion from a
    failed read. Check unit and disk receipts.
 6. Multi-Cell compute mode also exposes `list_projects`, `set_project`,
-   `connect_project` and `disconnect_project` (22 tools in total, listed even
-   for unsupported accounts and refused when unauthorized). Every project
-   call verifies a fresh `/v1/me` response for the dedicated compute runner
-   with `compute_projects: true` and checks all member Cell IDs against the
-   runner's current verified inventory. There is no owner input; the
-   controller binds the namespace to the authenticated runner.
+   `list_project_connections`, `connect_project` and `disconnect_project`
+   (23 tools in total, listed even for unsupported accounts and refused when
+   unauthorized). Every project call verifies a fresh `/v1/me` response for
+   the dedicated compute runner with `compute_projects: true`; `list_projects`
+   and `set_project` also check all member Cell IDs against the runner's
+   current verified inventory. There is no owner input; the controller binds
+   the namespace to the authenticated runner.
    - `list_projects` takes `{}` and reads active projects from
      `GET /v1/compute/projects`.
    - `set_project` takes a fresh 32-character lowercase hex `request_id`,
@@ -97,28 +98,42 @@ even from another directory.
      and latest observed `revision` if another change is needed.
 7. Opening same-worker project connections with `connect_project` requires
    both `compute_network: "project"` and `compute_projects: true` in `/v1/me`.
-   A linked runner may still use `disconnect_project` after its network
-   approval is withdrawn. Both tools
-   verify the fresh account, prior `/v1/sandboxes` inventory and exact
-   existing project revision from `GET /v1/compute/projects` (requiring every
-   member of that project to be assigned in current inventory) before writing
-   a local create-only intent under the separate `connections` `op_key`
-   domain and calling `POST /v1/compute/connections` with `idempotency-key`:
-   - `connect_project` takes a fresh 32-character lowercase hex `request_id`,
-     `name`, positive `revision`, `seconds` (5–300) and `rules` (1–32 unique
-     `{from, to, port}` entries between distinct members of that project on
-     nonprivileged TCP ports `>= 1024`, excluding `3128`).
-   - `disconnect_project` takes only `{request_id, name, revision}` and sends
-     `seconds: 0` and `rules: []`.
-   - Responses are strictly verified against `{name, revision, expires_at, rules}`,
-     where `expires_at` is an absolute positive Unix timestamp for connect
-     and `0` for disconnect.
-   - Pilot limits: same-worker only, private directed TCP and private DNS
-     `<member>.<project>.cells.internal` for permitted destinations only, no
-     external access, and no automatic renewal. Never retry after a lost or
-     uncertain reply; call `disconnect_project` with a fresh `request_id` to
-     withdraw any active grant or wait at most 300 seconds after the attempt
-     for expiry.
+   A linked runner may still use `list_project_connections` and
+   `disconnect_project` after its network approval is withdrawn:
+   - `list_project_connections` is read-only, takes `{}` (rejecting unknown
+     inputs), verifies fresh `/v1/me` `compute_projects: true` runner identity
+     without requiring `compute_network: "project"` or currently assigned
+     members (so grants can still be discovered and withdrawn after status
+     changes or member release), and sends `GET /v1/compute/connections` with
+     no idempotency key or body. It strictly validates the response
+     `{observed_at, connections: [{name, revision, rules, expires_at, state}]}`
+     sorted by `name` (unclosed, unexpired grants without any 5-second margin,
+     fresh Unix DB `observed_at`, `expires_at` 1–300 seconds after
+     `observed_at`, valid labels, revisions and unique directed rules, and no
+     extra fields). `state` (`"confirmed"` or `"unconfirmed"`) reports the
+     open receipt only, not live worker or guest process status. It performs
+     no automatic writes, withdrawals or retries.
+   - `connect_project` and `disconnect_project` verify the fresh account,
+     prior `/v1/sandboxes` inventory and exact existing project revision from
+     `GET /v1/compute/projects` (requiring every member of that project to be
+     assigned in current inventory) before writing a local create-only intent
+     under the separate `connections` `op_key` domain and calling
+     `POST /v1/compute/connections` with `idempotency-key`:
+     - `connect_project` takes a fresh 32-character lowercase hex `request_id`,
+       `name`, positive `revision`, `seconds` (5–300) and `rules` (1–32 unique
+       `{from, to, port}` entries between distinct members of that project on
+       nonprivileged TCP ports `>= 1024`, excluding `3128`).
+     - `disconnect_project` takes only `{request_id, name, revision}` and sends
+       `seconds: 0` and `rules: []`.
+     - Responses are strictly verified against `{name, revision, expires_at, rules}`,
+       where `expires_at` is an absolute positive Unix timestamp for connect
+       and `0` for disconnect.
+     - Pilot limits: same-worker only, private directed TCP and private DNS
+       `<member>.<project>.cells.internal` for permitted destinations only, no
+       external access, and no automatic renewal. Never retry after a lost or
+       uncertain reply; inspect active grants with `list_project_connections`,
+       call `disconnect_project` with a fresh `request_id` to withdraw any
+       active grant, or wait at most 300 seconds after the attempt for expiry.
 
 The default build, legacy single-Cell launcher, placement preview, local
 project jobs and controller-managed tasks remain offline and unchanged.

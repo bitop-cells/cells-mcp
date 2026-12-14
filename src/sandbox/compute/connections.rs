@@ -3,15 +3,20 @@
 use super::*;
 use cells_core::project::{
     Project, Projects,
-    network::{ConnectionAction, ConnectionRequest, Rule, valid_rules},
+    network::{ConnectionAction, ConnectionRequest, MAX_SECONDS, MIN_SECONDS, Rule, valid_rules},
 };
 use hyper::StatusCode;
 use std::collections::BTreeSet;
 
 const CONNECTIONS_PATH: &str = "/v1/compute/connections";
+const MAX_CONNECTIONS: usize = 8;
+const MAX_OBSERVED_AGE: u64 = 5;
+const MAX_OBSERVED_SKEW: u64 = 5;
 
 const CONNECTIONS_DISABLED: &str =
     "Project connections require compute_network: project and compute_projects for this runner";
+const LIST_CONNECTIONS_DISABLED: &str =
+    "Listing project connections requires compute_projects for this runner";
 const CONNECTION_INPUT: &str = "Expected a 32-character lowercase hex request_id, valid project label, positive revision, 5-300 seconds and 1-32 unique directed TCP rules between distinct members on nonprivileged ports >= 1024 excluding 3128";
 const DISCONNECT_INPUT: &str =
     "Expected a 32-character lowercase hex request_id, valid project label and positive revision";
@@ -63,6 +68,38 @@ struct ConnectionState {
     expires_at: u64,
     /// Active directed private TCP rules for this same-worker project grant (empty when disconnected).
     rules: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum OpenReceiptState {
+    // Open receipt states only; neither proves live worker or guest process status.
+    Confirmed,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ActiveConnection {
+    /// Existing project label for this unclosed, unexpired grant.
+    name: String,
+    /// Exact positive project revision recorded for this grant.
+    revision: u64,
+    /// 1-32 unique directed private TCP rules between distinct member labels on nonprivileged ports >= 1024 excluding 3128.
+    rules: Vec<Rule>,
+    /// Absolute Unix timestamp in seconds when this temporary grant expires (strictly greater than observed_at, at most 300 seconds remaining). No automatic renewal.
+    expires_at: u64,
+    /// Open receipt state only ("confirmed" or "unconfirmed"); not live worker enforcement or guest process status.
+    state: OpenReceiptState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProjectConnections {
+    /// Controller database observation timestamp in Unix seconds.
+    observed_at: u64,
+    /// Unclosed, unexpired project connection grants sorted by project name.
+    connections: Vec<ActiveConnection>,
 }
 
 impl ConnectProject {
@@ -117,6 +154,25 @@ fn find_verified_project<'a>(
         return Err(PROJECT_REVISION.into());
     }
     Ok(project)
+}
+
+fn get_connections_request() -> Result<Request<Full<Bytes>>, String> {
+    Request::get(CONNECTIONS_PATH)
+        .header("host", NAME)
+        .body(Full::new(Bytes::new()))
+        .map_err(|_| MISMATCH.into())
+}
+
+fn get_error(status: StatusCode) -> String {
+    match status.as_u16() {
+        400 | 422 => "Controller rejected project connections request.",
+        401 | 403 => "Project connections access denied. Check runner permissions.",
+        404 | 405 => "Controller does not support listing project connections.",
+        503 => "Project connections unavailable. Try again later.",
+        504 => "Timed out reading project connections.",
+        _ => "Cannot read project connections.",
+    }
+    .into()
 }
 
 fn post_connections_request(
@@ -198,7 +254,63 @@ fn verify_connection_reply(
     Ok(state)
 }
 
+fn verify_connections_reply(value: Value, now: u64) -> Result<ProjectConnections, String> {
+    if now == 0 {
+        return Err(MISMATCH.into());
+    }
+    let list: ProjectConnections = serde_json::from_value(value).map_err(|_| MISMATCH)?;
+    if list.observed_at == 0
+        || list.observed_at > now.saturating_add(MAX_OBSERVED_SKEW)
+        || now > list.observed_at.saturating_add(MAX_OBSERVED_AGE)
+        || list.connections.len() > MAX_CONNECTIONS
+    {
+        return Err(MISMATCH.into());
+    }
+    let mut prev_name: Option<&str> = None;
+    for conn in &list.connections {
+        if prev_name.is_some_and(|prev| prev >= conn.name.as_str()) {
+            return Err(MISMATCH.into());
+        }
+        prev_name = Some(conn.name.as_str());
+        let wire = ConnectionRequest {
+            name: conn.name.clone(),
+            revision: conn.revision,
+            seconds: MIN_SECONDS,
+            rules: conn.rules.clone(),
+        };
+        if wire.action() != Some(ConnectionAction::Open) {
+            return Err(MISMATCH.into());
+        }
+        let mut members = BTreeSet::new();
+        for r in &conn.rules {
+            members.insert(r.from.as_str());
+            members.insert(r.to.as_str());
+        }
+        if members.len() > MAX_CONNECTIONS {
+            return Err(MISMATCH.into());
+        }
+        let Some(remaining) = conn.expires_at.checked_sub(list.observed_at) else {
+            return Err(MISMATCH.into());
+        };
+        if remaining == 0 || remaining > MAX_SECONDS {
+            return Err(MISMATCH.into());
+        }
+    }
+    Ok(list)
+}
+
 impl Session {
+    async fn authorize_connection_list(&self, remote: &Remote) -> Result<(), String> {
+        if !self.multi() {
+            return Err(MISMATCH.into());
+        }
+        let me = self.authorize(remote).await?;
+        if !self.allows_projects(&me) {
+            return Err(LIST_CONNECTIONS_DISABLED.into());
+        }
+        Ok(())
+    }
+
     async fn authorize_connections(
         &self,
         remote: &Remote,
@@ -237,6 +349,31 @@ impl Session {
 
 #[tool_router(router = connection_tools, vis = "pub(crate)")]
 impl Cells {
+    #[tool(
+        name = "list_project_connections",
+        description = "List this dedicated runner's unclosed, unexpired same-worker project connection grants (without any 5-second margin), sorted by project name, with the controller database timestamp observed_at. Requires fresh /v1/me compute_projects: true identity (remains available even after compute_network: \"project\" approval is withdrawn, or after member release or status changes, so active grants can be discovered and withdrawn with disconnect_project). State (\"confirmed\" or \"unconfirmed\") reflects the open receipt only, not live worker or guest process status. Read-only; no automatic writes or retries.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_project_connections(
+        &self,
+        Parameters(_): Parameters<Empty>,
+    ) -> Result<Json<ProjectConnections>, String> {
+        let session = self.sandbox()?;
+        session.authorize_connection_list(&self.controller).await?;
+        let reply = self
+            .controller
+            .send(get_connections_request()?, 15)
+            .await
+            .map_err(get_error)?;
+        let now = now_secs().map_err(|_| MISMATCH.to_owned())?;
+        verify_connections_reply(reply, now).map(Json)
+    }
+
     #[tool(
         name = "connect_project",
         description = "Grant temporary directed private TCP and DNS (<member>.<project>.cells.internal) between members of an existing compute project on the same worker for 5-300 seconds. Requires fresh /v1/me compute_network: \"project\" and compute_projects: true, a verified project revision with every member in current inventory, and 1-32 unique rules (distinct members, nonprivileged TCP port >= 1024 excluding 3128). Same-worker only; no external access or automatic renewal. Supply a fresh 32-character lowercase hex request_id. Never retry after loss; call disconnect_project with a fresh request_id or wait at most 300 seconds after the attempt.",
@@ -997,6 +1134,355 @@ mod tests {
         assert!(post_error(StatusCode::BAD_REQUEST).contains("rejected"));
         assert!(post_error(StatusCode::FORBIDDEN).contains("denied"));
         assert!(post_error(StatusCode::NOT_FOUND).contains("does not support"));
+        assert!(get_error(StatusCode::BAD_REQUEST).contains("rejected"));
+        assert!(get_error(StatusCode::FORBIDDEN).contains("denied"));
+        assert!(get_error(StatusCode::NOT_FOUND).contains("does not support"));
+        assert!(get_error(StatusCode::SERVICE_UNAVAILABLE).contains("unavailable"));
+        assert!(get_error(StatusCode::GATEWAY_TIMEOUT).contains("Timed out"));
+    }
+
+    #[test]
+    fn list_connections_authority_persists_after_network_withdrawal() {
+        let base = json!({
+            "principal": "builder",
+            "role": "runner",
+            "kind": "service",
+            "max_cells": 4,
+            "file_transfer": "chunks-v1",
+            "compute_projects": true
+        });
+        let session = runner_session(PathBuf::from("/unused"));
+        // Allowed even when compute_network is absent, none, internet, or project.
+        assert!(session.allows_projects(&base));
+        assert!(!session.allows_project_network(&base));
+        for net in ["none", "internet", "project"] {
+            let mut v = base.clone();
+            v["compute_network"] = json!(net);
+            assert!(session.allows_projects(&v), "{net}");
+        }
+        // Denied when compute_projects is removed or non-true, or on single-cell/disqualified accounts.
+        for bad in [Value::Null, json!(false), json!("true"), json!(1)] {
+            let mut v = base.clone();
+            v["compute_projects"] = bad.clone();
+            assert!(!session.allows_projects(&v), "{bad}");
+        }
+        let mut removed = base.clone();
+        removed.as_object_mut().unwrap().remove("compute_projects");
+        assert!(!session.allows_projects(&removed));
+
+        let single = Session {
+            dir: PathBuf::from("/unused"),
+            runner: "builder".into(),
+            scope: Scope::Single,
+        };
+        let mut single_me = base.clone();
+        single_me["max_cells"] = json!(1);
+        assert!(!single.allows_projects(&single_me));
+    }
+
+    #[tokio::test]
+    async fn list_connections_wire_request_has_no_key_or_body() {
+        let req = get_connections_request().unwrap();
+        assert_eq!(req.method(), "GET");
+        assert_eq!(req.uri(), "/v1/compute/connections");
+        assert_eq!(req.headers().len(), 1);
+        assert_eq!(req.headers()["host"], NAME);
+        assert!(req.headers().get("idempotency-key").is_none());
+        assert!(req.headers().get("content-type").is_none());
+        assert!(
+            req.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+        // Empty input strictly rejects any extra fields.
+        assert!(serde_json::from_value::<Empty>(json!({})).is_ok());
+        for key in [
+            "name",
+            "project",
+            "revision",
+            "request_id",
+            "owner",
+            "state",
+        ] {
+            assert!(
+                serde_json::from_value::<Empty>(json!({key: "app"})).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_strict_list_connections_replies() {
+        let now = 1_765_650_000u64;
+        let rules = json!([
+            {"from": "web", "to": "api", "port": 8000},
+            {"from": "api", "to": "web", "port": 8000},
+            {"from": "api", "to": "db", "port": 5432}
+        ]);
+
+        // Empty listing and boundary observed_at (now - 5..=now + 5) accepted.
+        for obs in [now - 5, now, now + 5] {
+            let empty =
+                verify_connections_reply(json!({"observed_at": obs, "connections": []}), now)
+                    .unwrap();
+            assert_eq!(empty.observed_at, obs);
+            assert!(empty.connections.is_empty());
+        }
+
+        // Valid sorted listing with confirmed/unconfirmed, boundary revisions, expiries, ports, and 8 entries.
+        let valid = json!({
+            "observed_at": now,
+            "connections": [
+                {
+                    "name": "alpha",
+                    "revision": 1,
+                    "rules": [{"from": "web", "to": "db", "port": 1024}],
+                    "expires_at": now + 1,
+                    "state": "confirmed"
+                },
+                {
+                    "name": "beta",
+                    "revision": MAX_REVISION,
+                    "rules": rules,
+                    "expires_at": now + 300,
+                    "state": "unconfirmed"
+                }
+            ]
+        });
+        let parsed = verify_connections_reply(valid, now).unwrap();
+        assert_eq!(parsed.observed_at, now);
+        assert_eq!(parsed.connections.len(), 2);
+        assert_eq!(parsed.connections[0].state, OpenReceiptState::Confirmed);
+        assert_eq!(parsed.connections[1].state, OpenReceiptState::Unconfirmed);
+
+        // Max 8 sorted connections accepted; 9 rejected.
+        let mut eight: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({
+                    "name": format!("p{i}"),
+                    "revision": 1,
+                    "rules": [{"from": "web", "to": "api", "port": 3129}],
+                    "expires_at": now + 60,
+                    "state": "confirmed"
+                })
+            })
+            .collect();
+        assert!(
+            verify_connections_reply(json!({"observed_at": now, "connections": eight}), now)
+                .is_ok()
+        );
+        eight.push(json!({
+            "name": "p8",
+            "revision": 1,
+            "rules": [{"from": "web", "to": "api", "port": 3129}],
+            "expires_at": now + 60,
+            "state": "confirmed"
+        }));
+        assert!(
+            verify_connections_reply(json!({"observed_at": now, "connections": eight}), now)
+                .is_err()
+        );
+
+        // Max 32 unique rules and 8 distinct members accepted; 33 rules or 9 distinct members rejected.
+        let mut thirty_two: Vec<Value> = (0..32u16)
+            .map(|i| json!({"from": "web", "to": "api", "port": 2000 + i}))
+            .collect();
+        assert!(
+            verify_connections_reply(
+                json!({
+                    "observed_at": now,
+                    "connections": [{
+                        "name": "app",
+                        "revision": 1,
+                        "rules": thirty_two,
+                        "expires_at": now + 60,
+                        "state": "confirmed"
+                    }]
+                }),
+                now
+            )
+            .is_ok()
+        );
+        thirty_two.push(json!({"from": "api", "to": "web", "port": 2032}));
+        assert!(
+            verify_connections_reply(
+                json!({
+                    "observed_at": now,
+                    "connections": [{
+                        "name": "app",
+                        "revision": 1,
+                        "rules": thirty_two,
+                        "expires_at": now + 60,
+                        "state": "confirmed"
+                    }]
+                }),
+                now
+            )
+            .is_err()
+        );
+
+        let eight_members = json!([
+            {"from": "m0", "to": "m1", "port": 8000},
+            {"from": "m2", "to": "m3", "port": 8000},
+            {"from": "m4", "to": "m5", "port": 8000},
+            {"from": "m6", "to": "m7", "port": 8000}
+        ]);
+        assert!(
+            verify_connections_reply(
+                json!({
+                    "observed_at": now,
+                    "connections": [{
+                        "name": "app",
+                        "revision": 1,
+                        "rules": eight_members,
+                        "expires_at": now + 60,
+                        "state": "confirmed"
+                    }]
+                }),
+                now
+            )
+            .is_ok()
+        );
+        let nine_members = json!([
+            {"from": "m0", "to": "m1", "port": 8000},
+            {"from": "m2", "to": "m3", "port": 8000},
+            {"from": "m4", "to": "m5", "port": 8000},
+            {"from": "m6", "to": "m7", "port": 8000},
+            {"from": "m8", "to": "m0", "port": 8000}
+        ]);
+        assert!(
+            verify_connections_reply(
+                json!({
+                    "observed_at": now,
+                    "connections": [{
+                        "name": "app",
+                        "revision": 1,
+                        "rules": nine_members,
+                        "expires_at": now + 60,
+                        "state": "confirmed"
+                    }]
+                }),
+                now
+            )
+            .is_err()
+        );
+
+        // Zero local clock rejected.
+        assert!(
+            verify_connections_reply(json!({"observed_at": now, "connections": []}), 0).is_err()
+        );
+
+        // Reject bad observed_at (0, stale, future, non-integer, overflow), bad top-level shape/extras.
+        for bad_top in [
+            json!({"observed_at": 0, "connections": []}),
+            json!({"observed_at": now - 6, "connections": []}),
+            json!({"observed_at": now + 6, "connections": []}),
+            json!({"observed_at": u64::MAX, "connections": []}),
+            json!({"observed_at": -1, "connections": []}),
+            json!({"observed_at": now as f64 + 0.5, "connections": []}),
+            json!({"observed_at": now.to_string(), "connections": []}),
+            json!({"observed_at": now}),
+            json!({"connections": []}),
+            json!({"observed_at": now, "connections": {}}),
+            json!({"observed_at": now, "connections": [], "owner": "alice"}),
+            json!({"observed_at": now, "connections": [], "runner": "builder"}),
+        ] {
+            assert!(
+                verify_connections_reply(bad_top.clone(), now).is_err(),
+                "top bad: {bad_top}"
+            );
+        }
+
+        // Reject unsorted or duplicate names.
+        let item = |name: &str| {
+            json!({
+                "name": name,
+                "revision": 1,
+                "rules": [{"from": "web", "to": "db", "port": 5432}],
+                "expires_at": now + 60,
+                "state": "confirmed"
+            })
+        };
+        for pair in [
+            vec![item("beta"), item("alpha")],
+            vec![item("app"), item("app")],
+            vec![item("app-2"), item("app")],
+        ] {
+            assert!(
+                verify_connections_reply(json!({"observed_at": now, "connections": pair}), now)
+                    .is_err()
+            );
+        }
+
+        // Reject bad entries: expired / 5s margin / >300s, bad state, bad revision, bad name/rules/ports, extras/missing.
+        let base_entry = item("app");
+        for bad_entry in [
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now - 1, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now - 4, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": 0, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 301, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 305, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": u64::MAX, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "CONFIRMED"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "ok"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "dispatched"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "active"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": true}),
+            json!({"name": "app", "revision": 0, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": MAX_REVISION + 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "App", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app-", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "web", "port": 5432}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [
+                {"from": "web", "to": "db", "port": 5432},
+                {"from": "web", "to": "db", "port": 5432}
+            ], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 1023}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 3128}], "expires_at": now + 60, "state": "confirmed"}),
+            json!({"name": "app", "revision": 1, "rules": [{"from": "web", "to": "db", "port": 5432, "protocol": "tcp"}], "expires_at": now + 60, "state": "confirmed"}),
+        ] {
+            assert!(
+                verify_connections_reply(
+                    json!({"observed_at": now, "connections": [bad_entry]}),
+                    now
+                )
+                .is_err(),
+                "entry bad: {bad_entry}"
+            );
+        }
+        for extra in [
+            "owner",
+            "runner",
+            "host",
+            "endpoints",
+            "request_id",
+            "closed_by",
+            "issued_at",
+            "active",
+            "live",
+        ] {
+            let mut e = base_entry.clone();
+            e[extra] = json!("x");
+            assert!(
+                verify_connections_reply(json!({"observed_at": now, "connections": [e]}), now)
+                    .is_err(),
+                "extra {extra}"
+            );
+        }
+        for missing in ["name", "revision", "rules", "expires_at", "state"] {
+            let mut e = base_entry.clone();
+            e.as_object_mut().unwrap().remove(missing);
+            assert!(
+                verify_connections_reply(json!({"observed_at": now, "connections": [e]}), now)
+                    .is_err(),
+                "missing {missing}"
+            );
+        }
     }
 
     #[test]
@@ -1007,7 +1493,61 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(compute_tools.len(), 22);
+        assert_eq!(compute_tools.len(), 23);
+
+        let list = compute_tools
+            .iter()
+            .find(|t| t.name == "list_project_connections")
+            .unwrap();
+        let list_ann = list.annotations.as_ref().unwrap();
+        assert_eq!(list_ann.read_only_hint, Some(true));
+        assert_eq!(list_ann.destructive_hint, Some(false));
+        assert_eq!(list_ann.idempotent_hint, Some(true));
+        assert_eq!(list_ann.open_world_hint, Some(false));
+        assert!(list.output_schema.is_some());
+        let list_in = json!(list.input_schema);
+        assert!(list_in["properties"].get("owner").is_none());
+        assert!(list_in["properties"].get("name").is_none());
+        let list_out = json!(list.output_schema);
+        let mut list_out_keys: Vec<&str> = list_out["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        list_out_keys.sort();
+        assert_eq!(list_out_keys, vec!["connections", "observed_at"]);
+        let item_props = list_out["$defs"]["ActiveConnection"]["properties"]
+            .as_object()
+            .unwrap();
+        let mut item_keys: Vec<&str> = item_props.keys().map(String::as_str).collect();
+        item_keys.sort();
+        assert_eq!(
+            item_keys,
+            vec!["expires_at", "name", "revision", "rules", "state"]
+        );
+        assert_eq!(
+            list_out["$defs"]["OpenReceiptState"]["enum"],
+            json!(["confirmed", "unconfirmed"])
+        );
+        let list_desc = list.description.as_deref().unwrap();
+        for phrase in [
+            "unclosed, unexpired",
+            "5-second margin",
+            "sorted by project name",
+            "observed_at",
+            "compute_projects",
+            "withdrawn",
+            "disconnect_project",
+            "open receipt only",
+            "not live worker or guest process status",
+            "no automatic writes or retries",
+        ] {
+            assert!(
+                list_desc.contains(phrase),
+                "missing '{phrase}' in {list_desc}"
+            );
+        }
 
         let connect = compute_tools
             .iter()
@@ -1104,17 +1644,19 @@ mod tests {
         }
         .router()
         .list_all();
-        assert!(
-            !single_tools
-                .iter()
-                .any(|t| { t.name == "connect_project" || t.name == "disconnect_project" })
-        );
+        assert!(!single_tools.iter().any(|t| {
+            matches!(
+                t.name.as_ref(),
+                "list_project_connections" | "connect_project" | "disconnect_project"
+            )
+        }));
 
         let default_tools = Tools::default().router().list_all();
-        assert!(
-            !default_tools
-                .iter()
-                .any(|t| { t.name == "connect_project" || t.name == "disconnect_project" })
-        );
+        assert!(!default_tools.iter().any(|t| {
+            matches!(
+                t.name.as_ref(),
+                "list_project_connections" | "connect_project" | "disconnect_project"
+            )
+        }));
     }
 }

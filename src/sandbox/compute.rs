@@ -750,13 +750,15 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         for t in &tools {
             let field = match t.name.as_ref() {
                 "create_cell" | "set_project" | "connect_project" | "disconnect_project" => {
                     "request_id"
                 }
-                "list_cells" | "list_projects" | "preview_cell" => continue,
+                "list_cells" | "list_projects" | "list_project_connections" | "preview_cell" => {
+                    continue;
+                }
                 "sandbox_status" | "exec_cell" | "delete_cell" | "start_cell" | "stop_cell"
                 | "download_file" | "upload_file" | "start_process" | "read_process"
                 | "send_process" | "stop_process" | "download_chunk" | "upload_chunk"
