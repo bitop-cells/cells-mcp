@@ -700,10 +700,7 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(
-            compute_tools.len(),
-            if cfg!(feature = "terminal") { 25 } else { 24 }
-        );
+        assert_eq!(compute_tools.len(), COMPUTE_TOOL_COUNT);
 
         let streams = compute_tools
             .iter()

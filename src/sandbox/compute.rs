@@ -3,6 +3,8 @@
 mod binary;
 mod connections;
 mod inspect;
+#[cfg(feature = "previews")]
+mod previews;
 mod process;
 mod projects;
 mod streams;
@@ -724,6 +726,10 @@ impl Cells {
 }
 
 #[cfg(test)]
+const COMPUTE_TOOL_COUNT: usize =
+    24 + cfg!(feature = "terminal") as usize + 2 * cfg!(feature = "previews") as usize;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -757,10 +763,14 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(
-            tools.len(),
-            if cfg!(feature = "terminal") { 25 } else { 24 }
-        );
+        assert_eq!(tools.len(), COMPUTE_TOOL_COUNT);
+        for (name, enabled) in [
+            ("terminal_cell", cfg!(feature = "terminal")),
+            ("share_app_preview", cfg!(feature = "previews")),
+            ("revoke_app_preview", cfg!(feature = "previews")),
+        ] {
+            assert_eq!(tools.iter().any(|t| t.name == name), enabled, "{name}");
+        }
         for t in &tools {
             let field = match t.name.as_ref() {
                 "create_cell" | "set_project" | "connect_project" | "disconnect_project" => {
@@ -779,6 +789,10 @@ mod tests {
                 | "inspect_cell" | "check_port" => "cell_id",
                 #[cfg(feature = "terminal")]
                 "terminal_cell" => "cell_id",
+                #[cfg(feature = "previews")]
+                "share_app_preview" => "cell_id",
+                #[cfg(feature = "previews")]
+                "revoke_app_preview" => "preview_id",
                 _ => panic!("unexpected route"),
             };
             assert!(

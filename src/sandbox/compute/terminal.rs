@@ -1222,7 +1222,7 @@ mod tests {
         }
         .router()
         .list_all();
-        assert_eq!(compute_tools.len(), 25);
+        assert_eq!(compute_tools.len(), COMPUTE_TOOL_COUNT);
 
         let term = compute_tools
             .iter()

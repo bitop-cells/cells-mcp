@@ -36,6 +36,25 @@ action without input or output. Pause between empty reads. The controller
 limits a runner to 32 exchanges per second. A PTY closes after 120 seconds
 idle or when the Cell stops. Drain output before closing.
 
+## Testing a one-use app snapshot
+
+In the isolated lab, `previews` adds two tools to a multi-Cell launcher.
+The standard pilot launcher still has 24 tools. The existing `preview_cell`
+tool estimates placement and does not contact an application.
+
+1. Start a read-only HTTP service on guest loopback in an owned Ubuntu
+   Cell launched with `network: "isolated"`. Check the running generation
+   with `sandbox_status`. The member can see the rendered contents.
+2. Save a fresh 32-character lowercase hex `request_id`. Call
+   `share_app_preview` with that ID, `cell_id`, `generation`, `port`
+   (1024–65535 except 3128) and `ttl_seconds` (5–60). The lease can
+   shorten the offer. Only the linked member can open it in **Cells**.
+3. To withdraw the offer or recover a lost share reply, use
+   `revoke_app_preview` with the original share ID as `preview_id` and
+   a new `request_id`. Never resend a mutation. If revocation is
+   uncertain, assume the offer remains active until expiry. A dispatched
+   GET can finish and an image already seen cannot be recalled.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

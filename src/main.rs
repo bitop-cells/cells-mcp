@@ -159,6 +159,8 @@ impl Tools {
                     + Cells::stream_tools();
                 #[cfg(feature = "terminal")]
                 let tools = tools + Cells::terminal_tools();
+                #[cfg(feature = "previews")]
+                let tools = tools + Cells::preview_tools();
                 return tools;
             }
             return tools + Cells::sandbox_router();
