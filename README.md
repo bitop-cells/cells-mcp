@@ -404,6 +404,10 @@ This experiment has no credential input and cannot run project scripts.
 
 ## Interactive compute for a dedicated runner
 
+For application code, use the [Python and TypeScript SDKs](sdk/README.md).
+They use this same launcher, runner identity and local journal. The
+SDKs explicitly request isolated networking and default to `nano`.
+
 Build with `cargo build --release --locked --features sandbox`. A trusted
 launcher selects the multi-Cell tools by setting `CELLS_COMPUTE_DIR`
 to an absolute private directory (0700) and configuring the private API,

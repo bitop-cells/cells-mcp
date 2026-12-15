@@ -1,0 +1,21 @@
+{
+  "name": "@bitop/cells",
+  "version": "0.1.0",
+  "description": "Typed compute client for a self-hosted Bitop Cells launcher",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "model.js", "stdio.js"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bitop-cells/cells-mcp.git",
+    "directory": "sdk/node"
+  },
+  "private": true
+}

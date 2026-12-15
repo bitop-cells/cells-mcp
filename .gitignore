@@ -1,4 +1,10 @@
 /target/
+/sdk/tooling/node_modules/
+/sdk/python/build/
+/sdk/python/*.egg-info/
+/sdk/**/*.tgz
+__pycache__/
+*.pyc
 .DS_Store
 .env
 .env.*

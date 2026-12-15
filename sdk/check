@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R python "$work/source"
+cp -R tests "$work/tests"
+export PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+python3 -B -m pip wheel --no-deps --no-build-isolation --wheel-dir "$work" "$work/source"
+python3 -B -m pip install --no-deps --no-compile --target "$work/installed" "$work"/bitop_cells-*.whl
+test -f "$work/installed/bitop_cells/py.typed"
+PYTHONPATH="$work/installed" python3 -B -W error "$work/tests/test_client.py" -v
+if [[ "${SDK_MYPY:-0}" == 1 ]]; then
+  MYPYPATH="$work/installed" python3 -B -m mypy --python-version 3.9 --check-untyped-defs \
+    --warn-unused-ignores --cache-dir "$work/types" "$work/installed/bitop_cells" "$work/tests/consumer.py"
+fi
+
+export npm_config_offline=true npm_config_ignore_scripts=true npm_config_audit=false npm_config_fund=false
+(cd node && npm pack --silent --pack-destination "$work")
+npm install --prefix "$work" --no-package-lock --no-save "$work"/bitop-cells-*.tgz
+node --unhandled-rejections=strict --test "$work/tests/client.test.mjs"
+if [[ -n "${TSC:-}" ]]; then
+  compiler="$TSC"
+elif [[ -x tooling/node_modules/.bin/tsc ]]; then
+  compiler=tooling/node_modules/.bin/tsc
+else
+  compiler=tsc
+fi
+"$compiler" --strict --target es2022 --module nodenext --noEmit "$work/tests/consumer.mts"
+echo 'PASS installed Python wheel, Node package and strict TypeScript consumer'

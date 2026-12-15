@@ -21,10 +21,17 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
           echo "RUSTUP_TOOLCHAIN=1.98.1" >> "$GITHUB_ENV"
-      - name: Install release verification dependency
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22.23.0'
+      - name: Install release and SDK verification dependencies
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install cryptography==50.0.1
+          .venv/bin/pip install cryptography==50.0.1 setuptools==80.9.0 wheel==0.45.1 mypy==1.18.2
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          npm ci --prefix cells-mcp/sdk/tooling --no-audit --no-fund --ignore-scripts
+      - name: Check the installed Python and Node packages and TypeScript consumer
+        run: SDK_MYPY=1 ./sdk/check
+        working-directory: cells-mcp
       - run: ./check
         working-directory: cells-mcp
