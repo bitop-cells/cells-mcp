@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "sha256": {
+    "database.sh": "65748cdd7919146f003cfcda686428cbe482557dae6b2c647e1918fb7b5ac432",
+    "seed.sh": "9d0b07a8a143405896a6d15a375201f608cee436937c312d7f656a84de82e83b",
+    "service.pl": "0a3c6a9163e2b8ae74a2e4d04625db65753b13715f992379d5013454fe96e617"
+  },
+  "binary": {
+    "api.tgz": {
+      "bytes": 307560,
+      "sha256": "1ca46e20dd87e05fc28829e57fa219d134303cf6dd4f24c22434c0bf5f6c4002"
+    },
+    "db.tgz": {
+      "bytes": 5237211,
+      "sha256": "ff35f8145d5238db955613a160f3f728355a51c829a511fa786d2b34e3144bf1"
+    }
+  }
+}

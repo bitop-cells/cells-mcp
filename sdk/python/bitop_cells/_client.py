@@ -33,7 +33,8 @@ _REQUIRED = {
     "delete_cell": _TARGET,
 }
 _OPTIONAL = {"list_cells": "request_id", "create_cell": "image arch class network"}
-_READS = {"preview_cell", "list_cells", "sandbox_status", "download_file", events.TOOL}
+_READS = {"preview_cell", "list_cells", "sandbox_status", "download_file", events.TOOL,
+          "list_projects", "list_project_connections"}
 
 
 def request_id() -> str:
@@ -189,6 +190,11 @@ class Client:
         token = None
         if "command_id" in args:
             token = (args["cell_id"], args["command_id"])
+            if tool == "upload_chunk" and args["offset"]:
+                # One binary transfer keeps its original label. Every
+                # subsequent aligned offset has a separate write receipt.
+                m.require(token in self._used, "missing initial chunk")
+                token = (token[0], f"{token[1]}:{args['offset']}")
         elif tool == "create_cell":
             token = ("launch", args["request_id"])
         if token is not None:

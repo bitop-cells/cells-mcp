@@ -456,6 +456,12 @@ For application code, use the [Python and TypeScript SDKs](sdk/README.md).
 They use this same launcher, runner identity and local journal. The
 SDKs explicitly request isolated networking and default to `nano`.
 
+With an existing project runner, you can also run the
+[three-Cell PostgreSQL example](sdk/sample/README.md). Its separate
+Python entry point requests project networking, uploads its dependencies
+and checks the result through a private frontend. It uses the same
+24 tools. There is no application-specific controller configuration.
+
 Build with `cargo build --release --locked --features sandbox`. A trusted
 launcher selects the multi-Cell tools by setting `CELLS_COMPUTE_DIR`
 to an absolute private directory (0700) and configuring the private API,

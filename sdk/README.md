@@ -9,6 +9,12 @@ language runtimes. The TypeScript declarations ship with the Node module.
 See the [walkthrough](https://docs.cells.bitop.dev/docs/agents/sdk) for
 complete examples, including how to reconnect after a lost launch reply.
 
+For a separate Python example that explicitly requests project networking,
+see [Deploy a three-Cell application](sample/README.md). It starts a web
+frontend, an API and PostgreSQL from a pinned offline bundle. The example
+requires an existing project runner. The client methods below still
+request isolated networking.
+
 ## Install from source
 
 Use a matching checkout of `cells-core` beside `cells-mcp`. In
