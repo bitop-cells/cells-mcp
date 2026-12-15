@@ -19,6 +19,8 @@ mod pinned;
 mod previews;
 mod process;
 mod projects;
+#[cfg(feature = "schedules")]
+pub(crate) mod schedules;
 #[cfg(feature = "secrets")]
 pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]

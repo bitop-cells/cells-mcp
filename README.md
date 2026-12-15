@@ -327,6 +327,33 @@ An empty list, later revision or missing controller receipt is inconclusive.
 Never retry under either the same or a different key. Ask the operator to
 [check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
 
+## Run approved checks while disconnected
+
+Use a disposable, isolated Ubuntu Cell and a dedicated compute runner.
+Both the controller and the launcher need the optional `schedules`
+feature. Have the operator [approve one fixed check](https://github.com/bitop-cells/cells-controller#approve-a-recurring-check-in-the-disposable-lab).
+Add `CELLS_SCHEDULE_ID` to that runner's compute launcher settings.
+An absent ID keeps all three tools hidden.
+
+1. Call `cell_schedule({})`. Compare the plan with `sandbox_status` and
+   verify the workload, command digest, interval and count with the operator.
+2. Save a fresh 32-character lowercase hexadecimal `request_id`. Call
+   `start_cell_schedule` with that ID and the unchanged `plan` object.
+   The returned `start_request_id` must match. The first run is due one
+   interval later. You may close the launcher.
+3. Reconnect and call `cell_schedule` for the recorded results. To
+   cancel future checks, use `cancel_cell_schedule` with `schedule_id`,
+   `start_request_id` and a different fresh `request_id`. A check that
+   already started may finish. Preserve its recorded outcome.
+
+After a lost reply, reopen the same journal and read the schedule.
+Compare the complete plan and original start or cancellation ID.
+If they disagree or the result is unconfirmed, keep the journal and
+ask the operator to reconcile it. Never repeat an uncertain request,
+even under a new key. An unsuccessful check can have side effects.
+An exit code of zero or a nonzero exit is recorded without output.
+Stopping or deleting the Cell remains a separate runner action.
+
 ## Follow an enrolled runner's operations
 
 Use a disposable controller with the `events` feature and a feed enrolled

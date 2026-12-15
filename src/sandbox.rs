@@ -6,6 +6,8 @@ mod compute;
 pub(crate) use compute::CacheSource;
 #[cfg(feature = "events")]
 pub(crate) use compute::events::Source as EventSource;
+#[cfg(feature = "schedules")]
+pub(crate) use compute::schedules::Source as ScheduleSource;
 #[cfg(feature = "secrets")]
 pub(crate) use compute::secrets::Source as SecretSource;
 #[cfg(feature = "snapshots")]

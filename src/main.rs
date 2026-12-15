@@ -137,6 +137,8 @@ impl ServerHandler for Cells {
 struct Tools {
     #[cfg(feature = "events")]
     events: Option<sandbox::EventSource>,
+    #[cfg(feature = "schedules")]
+    schedules: Option<sandbox::ScheduleSource>,
     #[cfg(feature = "secrets")]
     secrets: Option<sandbox::SecretSource>,
     #[cfg(feature = "snapshots")]
@@ -162,6 +164,8 @@ impl Tools {
         Self {
             #[cfg(feature = "events")]
             events: None,
+            #[cfg(feature = "schedules")]
+            schedules: None,
             #[cfg(feature = "secrets")]
             secrets: None,
             #[cfg(feature = "snapshots")]
@@ -205,6 +209,12 @@ impl Tools {
                 #[cfg(feature = "events")]
                 let tools = if self.events.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::event_tools()
+                } else {
+                    tools
+                };
+                #[cfg(feature = "schedules")]
+                let tools = if self.schedules.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::schedule_tools()
                 } else {
                     tools
                 };
@@ -355,6 +365,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Event delivery requires an events build and dedicated compute launcher".into(),
         );
     }
+    if env::var_os("CELLS_SCHEDULE_ID").is_some()
+        && (!cfg!(feature = "schedules")
+            || launch != Mode::Local
+            || env::var_os("CELLS_COMPUTE_DIR").is_none())
+    {
+        return Err(
+            "Recurring work requires a schedules build and dedicated compute launcher".into(),
+        );
+    }
     #[cfg(feature = "sandbox")]
     let sandbox_dir = env::var_os("CELLS_SANDBOX_DIR").map(PathBuf::from);
     #[cfg(feature = "sandbox")]
@@ -386,6 +405,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
     #[cfg(feature = "events")]
     let events = sandbox::EventSource::configured(&principal, compute_dir.is_some())?;
+    #[cfg(feature = "schedules")]
+    let schedules = sandbox::ScheduleSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "secrets")]
     let secrets = sandbox::SecretSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "snapshots")]
@@ -442,6 +463,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools {
         #[cfg(feature = "events")]
         events,
+        #[cfg(feature = "schedules")]
+        schedules,
         #[cfg(feature = "secrets")]
         secrets,
         #[cfg(feature = "snapshots")]
@@ -467,6 +490,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .filter(|s| source.allowed(s))
             .ok_or("Expected the configured event subscriber")?;
+        source.current(session, &controller).await?;
+    }
+    #[cfg(feature = "schedules")]
+    if let Some(source) = &tools.schedules {
+        let session = tools
+            .sandbox
+            .as_ref()
+            .filter(|s| source.allowed(s))
+            .ok_or("Expected the configured recurring check runner")?;
         source.current(session, &controller).await?;
     }
     #[cfg(feature = "secrets")]
@@ -621,6 +653,8 @@ mod tests {
                 let cfg = Tools {
                     #[cfg(feature = "events")]
                     events: None,
+                    #[cfg(feature = "schedules")]
+                    schedules: None,
                     #[cfg(feature = "secrets")]
                     secrets: None,
                     #[cfg(feature = "snapshots")]
