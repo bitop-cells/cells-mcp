@@ -1,5 +1,11 @@
 # Cells MCP
 
+To give your local coding agent a machine on your own hardware,
+[install Bitop Cells](https://docs.cells.bitop.dev/docs/operators/installation)
+and [connect the launcher](https://docs.cells.bitop.dev/docs/operators/hosts#connect-your-agent).
+Build with `--features sandbox` for on-demand compute. The launcher
+runs over stdio and uses its own runner identity.
+
 A local stdio server and an optional independent executor for the trusted pilot.
 By default it exposes one read-only tool,
 `preview_cell`. The controller evaluates the authenticated runner's quota,
