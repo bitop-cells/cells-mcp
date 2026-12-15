@@ -17,6 +17,8 @@ mod pinned;
 mod previews;
 mod process;
 mod projects;
+#[cfg(feature = "secrets")]
+pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshots;
 mod streams;

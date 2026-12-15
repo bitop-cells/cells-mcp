@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+secrets = ["sandbox", "cells-core/secrets"]
 snapshots = ["sandbox", "cells-core/snapshots"]
 volumes = ["sandbox", "cells-core/volumes"]
 cache = ["sandbox", "rustix/process"]

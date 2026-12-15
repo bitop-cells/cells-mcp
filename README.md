@@ -327,6 +327,28 @@ An empty list, later revision or missing controller receipt is inconclusive.
 Never retry under either the same or a different key. Ask the operator to
 [check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
 
+## Test a one-use synthetic check
+
+Use the [offline test installation](https://github.com/bitop-cells/cells-web#verify-a-one-use-synthetic-check).
+The `secrets` build adds two tools only for a named compute launcher
+with `CELLS_SECRET_CHECK=verify-synthetic-v1` and matching controller
+policy. Never paste a secret into a conversation or tool call.
+
+1. The test launches an isolated ARM64 Ubuntu nano Cell for 300 seconds.
+   Its linked member approves the fixed verifier on that first boot.
+2. Save the `approval_id` and a distinct, fresh `request_id` of 32
+   lowercase hexadecimal characters. Call `verify_cell_secret` once
+   with both IDs and the approved `cell_id`, `generation`, `expires_at`
+   and `valid_until`. Leave more than five seconds before the deadline.
+3. If the answer is lost, use `cell_secret_result` with the original
+   `approval_id`. Require `verified`, matching metadata and the same
+   request ID. Any uncertainty requires operator review. Never replay,
+   even from a fresh journal.
+
+The verifier has no shell. The fixture uses the authenticated runner
+API to halt the guest and checks disk and unit removal after deletion.
+This experiment has no credential input and cannot run project scripts.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

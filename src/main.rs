@@ -127,6 +127,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "secrets")]
+    secrets: Option<sandbox::SecretSource>,
     #[cfg(feature = "snapshots")]
     snapshot: Option<sandbox::SnapshotSource>,
     #[cfg(feature = "volumes")]
@@ -148,6 +150,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "secrets")]
+            secrets: None,
             #[cfg(feature = "snapshots")]
             snapshot: None,
             #[cfg(feature = "volumes")]
@@ -186,6 +190,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "secrets")]
+                let tools = if self.secrets.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::secret_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "snapshots")]
                 let tools = if self.snapshot.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::snapshot_tools()
@@ -306,6 +316,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(project::worker::Shutdown::install)
         .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "secrets")]
+    let secrets = sandbox::SecretSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "snapshots")]
     let snapshot = sandbox::SnapshotSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "volumes")]
@@ -358,6 +370,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "secrets")]
+        secrets,
         #[cfg(feature = "snapshots")]
         snapshot,
         #[cfg(feature = "volumes")]
@@ -374,6 +388,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..tools
     };
+    #[cfg(feature = "secrets")]
+    if let Some(source) = &tools.secrets {
+        if !tools.sandbox.as_ref().is_some_and(|s| source.allowed(s)) {
+            return Err("Expected the configured synthetic check runner".into());
+        }
+        source.current(&controller).await?;
+    }
     #[cfg(feature = "snapshots")]
     if let Some(source) = &tools.snapshot {
         if !tools
@@ -517,6 +538,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "secrets")]
+                    secrets: None,
                     #[cfg(feature = "snapshots")]
                     snapshot: None,
                     #[cfg(feature = "volumes")]
