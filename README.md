@@ -256,6 +256,43 @@ only confirmed disposable files. Unset both cache settings before starting
 the standard launcher. No controller change or additional network access
 is required.
 
+## Test a persistent volume
+
+The [disposable ARM64 fixture](https://github.com/bitop-cells/cells-web#verify-a-persistent-volume)
+provisions one 64 MiB disk on a private worker. Use only nonsecret test
+files. A launcher without the extra tools can still run commands on
+an attached Cell using the same runner identity. Keep separate runner
+credentials and storage for people who should not share data.
+
+The fixture builds the controller, runtime and launcher with `volumes`
+enabled. It sets `CELLS_VOLUME_ID` to the exact configured `v-` ID
+for the multi-Cell launcher. The standard launcher has 24 tools. The
+configured launcher checks its identity, inventory and reservation
+before exposing three more.
+
+1. Create an isolated Ubuntu Cell with `arch` set to `arm64`. The default
+   architecture is `amd64`. Stop it and check `sandbox_status` for the
+   current generation, original lease deadline and `network` of `none`.
+2. Read `cell_volume` with no arguments. For `attach_volume`, save the
+   clean, unattached disk's `volume_id` and `revision`, the stopped
+   `cell_id` and `generation`, and a fresh 32-character lowercase hex
+   `request_id`. Pass those five fields once. The launcher supplies the
+   verified lease. The controller checks the assigned worker.
+3. Start the Cell and check the mount before writing to `/volume`.
+   Keep temporary files in `/work`. Close open files and move processes
+   outside the mount before stopping. A busy disk blocks a clean halt.
+4. Recheck both statuses. Use `detach_volume` with the current values
+   and a fresh ID after clean shutdown. The disk stays on the worker.
+   Repeat the attach and start steps on a fresh Cell to read its files.
+
+If a reply is lost, retain `volume-<request_id>.json` and call
+`cell_volume`. Confirm only the same disk with the original
+`last_request_id`, exactly one revision increase, `clean` true and the
+expected `attached_to` value (the target ID for attach, null for detach).
+Another change may have superseded yours. If any field differs, preserve
+the journal and have the operator reconcile the ledger and worker.
+Never replay an uncertain change under another ID.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

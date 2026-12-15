@@ -127,6 +127,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "volumes")]
+    volume: Option<sandbox::VolumeSource>,
     #[cfg(feature = "cache")]
     cache: Option<sandbox::CacheSource>,
     #[cfg(feature = "templates")]
@@ -144,6 +146,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "volumes")]
+            volume: None,
             #[cfg(feature = "cache")]
             cache: None,
             #[cfg(feature = "templates")]
@@ -178,6 +182,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "volumes")]
+                let tools = if self.volume.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::volume_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "cache")]
                 let tools = if self.cache.as_ref().is_some_and(|c| c.allowed(session)) {
                     tools + Cells::cache_tools()
@@ -286,6 +296,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(project::worker::Shutdown::install)
         .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "volumes")]
+    let volume = sandbox::VolumeSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "templates")]
     let templates = sandbox::TemplateSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "workspace")]
@@ -334,6 +346,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "volumes")]
+        volume,
         #[cfg(feature = "cache")]
         cache,
         #[cfg(feature = "templates")]
@@ -346,6 +360,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..tools
     };
+    #[cfg(feature = "volumes")]
+    if let Some(source) = &tools.volume {
+        if !tools
+            .sandbox
+            .as_ref()
+            .is_some_and(|session| source.allowed(session))
+        {
+            return Err("Expected the configured volume runner".into());
+        }
+        source.current(&controller).await?;
+    }
     #[cfg(feature = "workspace")]
     let tools = if let Some(dir) = env::var_os("CELLS_PROJECT_DIR") {
         if me["file_transfer"] != "chunks-v1" {
@@ -467,6 +492,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "volumes")]
+                    volume: None,
                     #[cfg(feature = "cache")]
                     cache: None,
                     #[cfg(feature = "templates")]

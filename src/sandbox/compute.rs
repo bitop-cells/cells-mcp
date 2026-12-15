@@ -22,6 +22,8 @@ mod streams;
 pub(crate) mod templates;
 #[cfg(feature = "terminal")]
 mod terminal;
+#[cfg(feature = "volumes")]
+pub(crate) mod volumes;
 use super::*;
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt};
 
@@ -465,11 +467,21 @@ impl Session {
     }
 
     pub(super) async fn current_compute(&self, remote: &Remote) -> Result<Cell, String> {
+        self.current_compute_on(remote, None).await
+    }
+
+    async fn current_compute_on(
+        &self,
+        remote: &Remote,
+        arch: Option<&str>,
+    ) -> Result<Cell, String> {
         let Scope::Cell { id, name, .. } = &self.scope else {
             return Err(MISMATCH.into());
         };
         let v = read(remote, &format!("/v1/cells/{id}")).await?;
-        if v["id"] != *id {
+        // Some workers omit placement on status. A qualified operation
+        // still needs the controller to verify the assigned private site.
+        if v["id"] != *id || arch.is_some_and(|a| v.get("arch").is_some_and(|v| v != a)) {
             return Err(MISMATCH.into());
         }
         let ttl = serde_json::from_value(v["max_run_seconds"].clone()).map_err(|_| MISMATCH)?;

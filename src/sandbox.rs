@@ -6,6 +6,8 @@ mod compute;
 pub(crate) use compute::CacheSource;
 #[cfg(feature = "templates")]
 pub(crate) use compute::templates::Source as TemplateSource;
+#[cfg(feature = "volumes")]
+pub(crate) use compute::volumes::Source as VolumeSource;
 mod files;
 #[cfg(test)]
 mod tests;
