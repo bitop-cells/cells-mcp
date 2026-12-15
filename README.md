@@ -327,6 +327,28 @@ An empty list, later revision or missing controller receipt is inconclusive.
 Never retry under either the same or a different key. Ask the operator to
 [check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
 
+## Read one project in the disposable lab
+
+Build with `--features project-reader`. The separate `cells-mcp project-reader`
+command offers only `list_project_cells` with an empty object as input.
+It returns the approved project revision, recorded member names and
+Cell IDs, public certificate fingerprint and expiry. It cannot check
+live status, send a command or change the project.
+
+Set only these Cells variables for the reader process.
+
+| Variable | Value |
+| --- | --- |
+| `CELLS_API_ADDRESS` | Private controller IP and port. |
+| `CELLS_READER_DIR` | Absolute path to the separate, owner-only reader directory with mode `0700` and `key.der` mode `0600`. |
+| `CELLS_READER_PROJECT` | Exact approved project label. |
+| `CELLS_READER_REVISION` | Approved positive decimal revision without leading zeros. |
+
+The launcher verifies the current grant before advertising the tool and
+again on each call. A changed assignment, expired approval or unavailable
+controller means the agent has no current result. Never substitute a
+runner key. See the [isolated walkthrough](https://github.com/bitop-cells/cells-web#verify-project-specific-credentials).
+
 ## Test a one-use synthetic check
 
 Use the [offline test installation](https://github.com/bitop-cells/cells-web#verify-a-one-use-synthetic-check).

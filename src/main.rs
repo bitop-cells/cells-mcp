@@ -6,6 +6,8 @@ mod job;
 mod probe;
 #[cfg(feature = "workspace")]
 mod project;
+#[cfg(feature = "project-reader")]
+mod reader;
 #[cfg(feature = "sandbox")]
 mod sandbox;
 #[cfg(feature = "workspace")]
@@ -283,6 +285,26 @@ fn mode(args: &[String], selected: Option<&str>) -> Result<Mode, &'static str> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "project-reader")]
+    if args == ["project-reader"] {
+        if env::vars_os().any(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CELLS_")
+                && !matches!(
+                    name.as_ref(),
+                    "CELLS_READER_DIR"
+                        | "CELLS_READER_PROJECT"
+                        | "CELLS_READER_REVISION"
+                        | "CELLS_API_ADDRESS"
+                )
+        }) {
+            return Err("Use a separate project reader launcher".into());
+        }
+        return reader::serve().await;
+    }
+    if env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CELLS_READER_")) {
+        return Err("Project reader settings require a project reader launcher".into());
+    }
     let selected = env::var_os("CELLS_TASK_MODE")
         .map(|v| v.into_string().map_err(|_| "invalid task mode"))
         .transpose()?;

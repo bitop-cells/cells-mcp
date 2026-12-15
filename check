@@ -19,6 +19,6 @@ python3 -B deploy/test_sync_release.py
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --quiet --all-features
-for feature in probe workspace sandbox terminal previews member lifecycle templates cache volumes snapshots secrets; do
+for feature in probe workspace sandbox terminal previews member lifecycle templates cache volumes snapshots secrets project-reader; do
   cargo test --locked --quiet --features "$feature"
 done
