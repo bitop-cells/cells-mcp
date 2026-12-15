@@ -2,6 +2,8 @@
 //! owns neither the VM lifetime nor its identity. No task or host selectors.
 use super::*;
 mod compute;
+#[cfg(feature = "templates")]
+pub(crate) use compute::templates::Source as TemplateSource;
 mod files;
 #[cfg(test)]
 mod tests;

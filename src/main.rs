@@ -71,13 +71,23 @@ impl Cells {
         &self,
         Parameters(spec): Parameters<Preview>,
     ) -> Result<Json<Assessment>, String> {
-        let req = request(&spec)?;
+        let value = self.assess_placement(request(&spec)?).await?;
+        serde_json::from_value(value)
+            .map(Json)
+            .map_err(|_| "Invalid controller assessment".into())
+    }
+}
+
+impl Cells {
+    async fn assess_placement(&self, req: Request<Full<Bytes>>) -> Result<Value, String> {
         let _permit = timeout(Duration::from_secs(2), self.preview_slot.acquire())
             .await
             .map_err(|_| "A preview is already running")?
             .map_err(|_| "Preview closed")?;
-        let value = self.controller.send(req, 15).await.map_err(|status| {
-            match status.as_u16() {
+        self.controller
+            .send(req, 15)
+            .await
+            .map_err(|status| match status.as_u16() {
                 400 | 422 => "The controller rejected this preview input.",
                 401 | 403 => {
                     "Runner access denied. Check the configured identity and controller version."
@@ -85,11 +95,8 @@ impl Cells {
                 503 => "The preview service or quota ledger is busy. Try again later.",
                 504 => "Timed out waiting for the controller.",
                 _ => "Placement preview unavailable. Check the private API connection.",
-            }
-        })?;
-        serde_json::from_value(value)
-            .map(Json)
-            .map_err(|_| "Invalid controller assessment".into())
+            })
+            .map_err(String::from)
     }
 }
 
@@ -120,6 +127,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "templates")]
+    templates: Option<sandbox::TemplateSource>,
     #[cfg(feature = "sandbox")]
     sandbox: Option<sandbox::Session>,
     #[cfg(feature = "probe")]
@@ -133,6 +142,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "templates")]
+            templates: None,
             #[cfg(feature = "probe")]
             probe_dir: env::var_os("CELLS_PROBE_DIR").map(PathBuf::from),
             #[cfg(feature = "workspace")]
@@ -163,6 +174,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "templates")]
+                let tools = if self.templates.as_ref().is_some_and(|c| c.allowed(session)) {
+                    tools + Cells::template_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "lifecycle")]
                 if session.is_lifecycle_runner() {
                     return tools + Cells::lifecycle_tools();
@@ -259,6 +276,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(project::worker::Shutdown::install)
         .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "templates")]
+    let templates = sandbox::TemplateSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "workspace")]
     if launch == Mode::Plan {
         let project = project::Project::configured(&principal)?;
@@ -303,6 +322,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "templates")]
+        templates,
         sandbox: match compute_dir {
             Some(dir) => Some(sandbox::Session::open_compute(dir, &me, &controller).await?),
             None => sandbox_dir
@@ -432,6 +453,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "templates")]
+                    templates: None,
                     probe_dir: probe.then(|| "/probe".into()),
                     workspace_dir: workspace.then(|| "/workspace".into()),
                     project: None,

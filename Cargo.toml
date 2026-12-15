@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+templates = ["sandbox"]
 lifecycle = ["sandbox"]
 member = ["sandbox"]
 previews = ["sandbox"]

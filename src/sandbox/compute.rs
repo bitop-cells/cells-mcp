@@ -14,6 +14,8 @@ mod previews;
 mod process;
 mod projects;
 mod streams;
+#[cfg(feature = "templates")]
+pub(crate) mod templates;
 #[cfg(feature = "terminal")]
 mod terminal;
 use super::*;
@@ -211,7 +213,7 @@ struct Inventory {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Filter {
-    /// Supply the original create_cell request_id to reconcile a lost reply.
+    /// Supply the original launch request_id to reconcile a lost reply.
     #[schemars(length(equal = 32))]
     request_id: Option<String>,
 }
@@ -229,18 +231,22 @@ impl Inventory {
     }
 
     fn parse(value: Value) -> Result<Self, String> {
+        if !value["cells"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 8 && rows.iter().all(Value::is_object))
+        {
+            return Err(MISMATCH.into());
+        }
         let data: Self = serde_json::from_value(value).map_err(|_| MISMATCH)?;
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
-        if data.cells.len() > 8
-            || data.cells.iter().any(|item| {
-                !job::valid_id(&item.id)
-                    || !key_valid(&item.request_id)
-                    || item.name != format!("sandbox-{}", &item.request_id[..12])
-                    || !ids.insert(&item.id)
-                    || !names.insert(&item.name)
-            })
-        {
+        if data.cells.iter().any(|item| {
+            !job::valid_id(&item.id)
+                || !key_valid(&item.request_id)
+                || item.name != format!("sandbox-{}", &item.request_id[..12])
+                || !ids.insert(&item.id)
+                || !names.insert(&item.name)
+        }) {
             return Err(MISMATCH.into());
         }
         Ok(data)
@@ -540,35 +546,7 @@ impl Cells {
         &self,
         Parameters(input): Parameters<Provision>,
     ) -> Result<Json<Cell>, String> {
-        let session = self.sandbox()?;
-        input.validate()?;
-        let _lock = session.lock()?;
-        let (inventory, me) = session.inventory_with_account(&self.controller).await?;
-        let (key, name, spec, resources) =
-            input.launch(&session.runner, session.network_policy(&me))?;
-        if let Some(row) = inventory.cells.iter().find(|c| c.request_id == key) {
-            return Err(format!(
-                "Launch already assigned to {}. Check sandbox_status.",
-                row.id
-            ));
-        }
-        session.record(
-            &format!("launch-{key}.json"),
-            &json!({"runner":session.runner,"key":key,"spec":spec}),
-        )?;
-        let result = job::mutate(
-            &self.controller,
-            Request::post("/v1/cells"),
-            &key,
-            spec.clone(),
-        )
-        .await
-        .map_err(String::from)?;
-        let cell = session.verify_create(&result, &name, input.ttl, &spec, &resources)?;
-        session
-            .record(&format!("receipt-{key}.json"), &cell)
-            .map_err(|_| UNCERTAIN)?;
-        Ok(Json(cell))
+        self.submit_launch(input, || Ok(None)).await
     }
 
     #[tool(
@@ -728,6 +706,47 @@ impl Cells {
             .await?
             .delete_cell(&self.controller, input)
             .await
+    }
+}
+
+impl Cells {
+    // Both tools use one launch namespace. Check any local template pin again
+    // after the remote reads and before claiming this request in the journal.
+    async fn submit_launch(
+        &self,
+        input: Provision,
+        review: impl FnOnce() -> Result<Option<Value>, String>,
+    ) -> Result<Json<Cell>, String> {
+        let session = self.sandbox()?;
+        input.validate()?;
+        let _lock = session.lock()?;
+        let (inventory, me) = session.inventory_with_account(&self.controller).await?;
+        let (key, name, spec, resources) =
+            input.launch(&session.runner, session.network_policy(&me))?;
+        if let Some(row) = inventory.cells.iter().find(|c| c.request_id == key) {
+            return Err(format!(
+                "Launch already assigned to {}. Check sandbox_status.",
+                row.id
+            ));
+        }
+        let mut intent = json!({"runner":session.runner,"key":key,"spec":spec});
+        if let Some(template) = review()? {
+            intent["template"] = template;
+        }
+        session.record(&format!("launch-{key}.json"), &intent)?;
+        let result = job::mutate(
+            &self.controller,
+            Request::post("/v1/cells"),
+            &key,
+            spec.clone(),
+        )
+        .await
+        .map_err(String::from)?;
+        let cell = session.verify_create(&result, &name, input.ttl, &spec, &resources)?;
+        session
+            .record(&format!("receipt-{key}.json"), &cell)
+            .map_err(|_| UNCERTAIN)?;
+        Ok(Json(cell))
     }
 }
 
@@ -1594,6 +1613,8 @@ mod tests {
             json!({"cells":[{"id":row["id"],"name":row["name"]}]})
         );
         assert!(parse(json!([row, row])).is_err());
+        assert!(Inventory::parse(json!([[]])).is_err());
+        assert!(parse(json!([[row["id"], row["name"], row["request_id"]]])).is_err());
         for (field, bad) in [
             ("id", json!("../")),
             ("name", json!("sandbox-000000000000")),

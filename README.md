@@ -108,6 +108,58 @@ the offer can still be used until it expires. Check status and quota.
 The original lease keeps running while the Cell is stopped. A restart
 changes the generation, so check it again before sending commands.
 
+## Test a reusable launch template
+
+In a disposable installation, build both the controller and the launcher
+with `--locked --features templates`. Use the [dedicated runner](#interactive-compute-for-a-dedicated-runner)
+setup below. The standard build has no template tools.
+
+An operator can give a runner a short list of repeatable settings. The
+catalog selects ordinary isolated Cells. It grants no permissions and
+does not restrict the separate `create_cell` tool.
+
+Save this example as a regular file in a directory controlled by the
+launcher operator. Change `compute-one` to the configured runner before
+reviewing the file.
+
+```json
+{
+  "version": 1,
+  "runner": "compute-one",
+  "templates": [
+    {"name":"small-dev","class":"nano","image":"ubuntu","arch":"arm64","ttl":300,"network":"isolated"}
+  ]
+}
+```
+
+- List 1–16 entries in ascending order by unique name. Use up to 32
+  lowercase letters, digits and hyphens, starting with a letter and
+  ending with a letter or digit.
+- Choose `nano` or `micro`, `ubuntu` or `busybox`, `arm64` or `amd64`,
+  a 15–3600 second lease and `isolated` networking. Leave out commands,
+  file paths, credentials, host selections and custom resource overrides.
+- Set `CELLS_TEMPLATES_FILE` to its absolute path. The file must have
+  one link, at most 16 KiB and no group or other write permission.
+  Use mode 0600. Keep the file, its parent directories and the launcher's
+  environment outside the agent's control.
+- Review the file and pin the 64 lowercase hex characters from
+  `shasum -a 256 /absolute/path/catalog.json` in `CELLS_TEMPLATES_SHA256`.
+  Store the reviewed value separately. Recomputing the pin on startup
+  would silently accept edits. Even a newline changes the revision.
+
+Use `list_cell_templates` to get a `name` and `sha256`. Pass both to
+`preview_cell_template` and check the settings, resource sizes and
+placement. A fit reserves nothing. Call `launch_cell_template` once with
+those two fields and a fresh 32-character lowercase hex `request_id`.
+The launcher checks placement again and submits an ordinary launch.
+An internet-enabled runner still gets loopback only.
+
+If the reply is lost, call `list_cells` with the original `request_id`,
+then `sandbox_status` with the returned Cell ID. Do not repeat the launch
+when the result is empty. Reconcile the reservation with the operator.
+To change the catalog, review and pin the new file, restart the launcher
+and list the templates again. Existing Cells keep their original leases.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted
