@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -38,16 +39,24 @@ def require(condition):
 
 def discover(mode):
     tools = []
-    for name, fields in TOOLS.items():
+    declarations = TOOLS.copy()
+    if mode in ("events", "event_string", "event_range"):
+        declarations["read_runner_events"] = "after! limit!"
+    for name, fields in declarations.items():
         if mode == "missing" and name == "list_cells":
             continue
         if mode == "incompatible" and name == "sandbox_status":
             fields = ""
         schema = {"type": "object", "properties": {}, "required": []}
+        if name == "read_runner_events":
+            schema["additionalProperties"] = False
         for field in fields.split():
             key = field.rstrip("!")
             kind = "integer" if key == "generation" else "string"
             schema["properties"][key] = {"type": kind}
+            if key == "limit" and mode != "event_string":
+                schema["properties"][key] = dict(type="integer", minimum=1,
+                                                 maximum=33 if mode == "event_range" else 32)
             if field.endswith("!"):
                 schema["required"].append(key)
         tools.append({"name": name, "inputSchema": schema})
@@ -127,15 +136,21 @@ def serve(steps, trace):
         step = next(steps, None)
         require(isinstance(step, dict) and params.get("name") == step["name"])
         require(isinstance(params.get("arguments"), dict))
+        if step["name"] == "read_runner_events":
+            require(type(params["arguments"].get("limit")) is int)
         fault = step.get("fault", "normal")
+        if fault == "slow":
+            time.sleep(1.25)
+            fault = "normal"
         if fault == "stubborn":
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             fault = "partial"
         if fault == "eof":
             return
-        if fault == "partial":
+        if fault in ("partial", "torn"):
             write(b'{"jsonrpc":"2.0","result":')
-            time.sleep(60)
+            if fault == "partial":
+                time.sleep(60)
             return
         if fault == "malformed":
             write(b'{"jsonrpc":"2.0","result":}\n')
@@ -168,14 +183,20 @@ def main():
     print(DIAGNOSTIC, file=sys.stderr, flush=True)
     require(len(sys.argv) == 1)
     require("PATH" in os.environ and "TEST_AMBIENT" not in os.environ)
-    require({key for key in os.environ if key.startswith("CELLS_")} == ENV_KEYS)
     directory = Path(os.environ["CELLS_COMPUTE_DIR"])
     require(directory.is_absolute())
     plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
     require(isinstance(plan, dict))
     mode = plan.get("mode", "normal")
     steps = plan.get("steps", [])
-    require(mode in ("normal", "missing", "incompatible", "version"))
+    events = ("events", "missing_events", "event_string", "event_range")
+    require(mode in ("normal", "missing", "incompatible", "version") + events)
+    expected = ENV_KEYS
+    if mode in events:
+        expected = ENV_KEYS | {"CELLS_EVENT_FEED_ID"}
+        feed = os.environ["CELLS_EVENT_FEED_ID"]
+        require(re.fullmatch("[0-9a-f]{32}", feed) and feed == plan.get("feed", feed))
+    require({key for key in os.environ if key.startswith("CELLS_")} == expected)
     require(isinstance(steps, list))
     with (directory / "calls.jsonl").open("a", encoding="utf-8") as trace:
         handshake(mode, trace)

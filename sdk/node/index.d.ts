@@ -5,6 +5,8 @@ export interface Config {
   runner: string
   credentials: string
   journal: string
+  /** Operator-enrolled runner feed. Requires the events build. */
+  eventFeedId?: string
   /** Per RPC. Defaults to 180000. */
   timeoutMs?: number
 }
@@ -31,6 +33,22 @@ export interface Cell {
   readonly resources: Resources
 }
 export interface Assignment { readonly id: string; readonly name: string }
+export interface RunnerEvent {
+  readonly cursor: string
+  readonly at: number
+  /** Groups observations in this feed only. */
+  readonly operation_id: string
+  readonly action: 'run' | 'create' | 'exec' | 'get' | 'put' | 'start' | 'stop' | 'delete'
+  readonly state: 'pending' | 'ok' | 'unconfirmed' | 'refused'
+  readonly cell_id: string | null
+}
+export interface EventPage {
+  readonly cursor: string
+  readonly events: readonly RunnerEvent[]
+  readonly more: boolean
+}
+export interface EventQuery { after?: string; limit?: number }
+export interface Subscription extends EventQuery { maxPages?: number; waitSeconds?: number }
 export interface Assessment {
   readonly decision: 'fits' | 'blocked' | 'unknown'
   readonly reasons: readonly string[]
@@ -71,6 +89,9 @@ export class Client {
   /** Ordinary AMD64 placement, advisory only. */
   preview(options?: Profile): Promise<Assessment>
   listCells(requestId?: RequestId): Promise<readonly Assignment[]>
+  readEvents(options?: EventQuery): Promise<EventPage>
+  /** Pull nonempty pages on demand. Save the cursor after processing each page. */
+  subscribeEvents(options?: Subscription): AsyncIterableIterator<EventPage>
   status(cellId: string): Promise<Cell>
   /** Read the current Cell for a saved launch key. Never issues a launch. */
   recover(requestId: RequestId, options?: Profile): Promise<Cell>

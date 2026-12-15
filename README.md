@@ -327,6 +327,27 @@ An empty list, later revision or missing controller receipt is inconclusive.
 Never retry under either the same or a different key. Ask the operator to
 [check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
 
+## Follow an enrolled runner's operations
+
+Use a disposable controller with the `events` feature and a feed enrolled
+for your dedicated runner. Build the launcher with `--features events`.
+Alongside the normal compute settings, set `CELLS_EVENT_FEED_ID` to the
+32 lowercase hex digits supplied by the operator. Without this opt-in the
+standard tool list stays unchanged.
+
+Call `read_runner_events` with `after` set to the feed ID followed by `.0`
+and `limit` set to an integer from 1 to 32. Each successful page includes
+`events`, `cursor` and `more`. Save the returned cursor after handling
+the entire page, then use it for the next `after`. A lost page can be
+read again. Deduplicate by event cursor. A failed or retired cursor
+requires investigation before you choose another starting point.
+
+This tool reads audit metadata. A single user action can produce several
+operations, including a command to quiesce processes before stop. Keep
+your original launch key, command labels and removal receipts. The feed
+cannot recover output or authorize additional work. The
+[SDKs](sdk/README.md) can also pull pages on demand.
+
 ## Continue a running job with a second agent
 
 Build with `--features handoff` and follow the

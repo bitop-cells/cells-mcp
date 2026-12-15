@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import * as events from './events.js'
 import { Failure, Transport } from './stdio.js'
 import * as m from './model.js'
 import { check, matches } from './model.js'
@@ -27,7 +29,7 @@ export class OutcomeUnknown extends CellsError {
 }
 
 const targetKeys = ['cell_id', 'generation']
-const reads = new Set(['preview_cell', 'list_cells', 'sandbox_status', 'download_file'])
+const reads = new Set(['preview_cell', 'list_cells', 'sandbox_status', 'download_file', events.tool])
 const required = {
   preview_cell: ['class', 'image', 'ttl'],
   list_cells: [],
@@ -42,18 +44,24 @@ const required = {
 }
 const optional = { list_cells: ['request_id'], create_cell: ['image', 'arch', 'class', 'network'] }
 
-function checkTools(tools) {
+function checkTools(tools, subscribed) {
   const schemas = new Map()
   for (const tool of tools) {
     check(typeof tool.name === 'string' && !schemas.has(tool.name))
     schemas.set(tool.name, tool.inputSchema)
   }
-  for (const [name, names] of Object.entries(required)) {
+  const expected = subscribed ? { ...required, [events.tool]: ['after', 'limit'] } : required
+  for (const [name, names] of Object.entries(expected)) {
     const schema = schemas.get(name)
     check(schema?.type === 'object' && m.object(schema.properties))
     const keys = schema.required ?? []
     check(Array.isArray(keys) && keys.length === names.length && names.every(k => keys.includes(k)))
     check([...names, ...(optional[name] ?? [])].every(k => Object.hasOwn(schema.properties, k)))
+    if (name === events.tool) {
+      const { after, limit } = schema.properties
+      check(Object.keys(schema.properties).length === 2 && schema.additionalProperties === false)
+      check(after?.type === 'string' && limit?.type === 'integer' && limit.minimum === 1 && limit.maximum === 32)
+    }
   }
 }
 
@@ -95,6 +103,7 @@ function commandKey(options) {
 
 const internal = Symbol('connected')
 export class Client {
+  #feed
   #runner
   #transport
   #tail = Promise.resolve()
@@ -102,8 +111,8 @@ export class Client {
   #used = new Set()
 
   static async connect(config) {
-    m.fields(config, ['executable', 'address', 'runner', 'credentials', 'journal'], ['timeoutMs'])
-    const { executable, address, runner, credentials, journal, timeoutMs = 180000 } = config
+    m.fields(config, ['executable', 'address', 'runner', 'credentials', 'journal'], ['timeoutMs', 'eventFeedId'])
+    const { executable, address, runner, credentials, journal, timeoutMs = 180000, eventFeedId } = config
     check(typeof executable === 'string' && isAbsolute(executable) && !executable.includes('\0'), 'executable')
     check(matches(/^[^\s/\x00]{1,255}:[0-9]{1,5}$/, address), 'controller address')
     check(matches(m.label, runner) && runner !== 'operator', 'runner')
@@ -115,19 +124,24 @@ export class Client {
       PATH: '/usr/bin:/bin', CELLS_API_ADDRESS: address, CELLS_RUNNER_PRINCIPAL: runner,
       CELLS_RUNNER_DIR: credentials, CELLS_COMPUTE_DIR: journal,
     }
+    if (eventFeedId !== undefined) {
+      check(matches(m.requestIdPattern, eventFeedId), 'event feed ID')
+      env.CELLS_EVENT_FEED_ID = eventFeedId
+    }
     let transport
     try {
       transport = await Transport.open(executable, env, timeoutMs)
-      checkTools(transport.tools)
-      return new Client(internal, runner, transport)
+      checkTools(transport.tools, eventFeedId !== undefined)
+      return new Client(internal, runner, transport, eventFeedId)
     } catch (e) {
       await transport?.close()
       throw new CellsError('connect', e instanceof Failure ? e.kind : 'incompatible launcher')
     }
   }
 
-  constructor(token, runner, transport) {
+  constructor(token, runner, transport, feed) {
     check(token === internal, 'constructor. Use Client.connect')
+    this.#feed = feed
     this.#runner = runner
     this.#transport = transport
   }
@@ -196,6 +210,50 @@ export class Client {
   async listCells(key) {
     check(key === undefined || matches(m.requestIdPattern, key), 'request ID')
     return this.#call('list_cells', key ? { request_id: key } : {}, r => m.assignments(r, this.#runner, key))
+  }
+
+  async readEvents(options = {}) {
+    return this.#eventPage(options)
+  }
+
+  #eventPage(options, idleUntil) {
+    if (!this.#feed) throw new CellsError(events.tool, 'not configured')
+    m.fields(options, [], ['after', 'limit'])
+    const { after = this.#feed + '.0', limit = 16 } = options
+    const offset = events.position(this.#feed, after)
+    check(m.integer(limit, 1, 32), 'page size')
+    return this.#enqueue(() => {
+      // A command ahead of this idle poll may have consumed the wait window.
+      if (idleUntil !== undefined && performance.now() >= idleUntil) return
+      return this.#invoke(events.tool, { after, limit }, r => events.decode(r, this.#feed, offset, limit))
+    })
+  }
+
+  async *subscribeEvents(options = {}) {
+    m.fields(options, [], ['after', 'limit', 'maxPages', 'waitSeconds'])
+    const { limit = 16, maxPages = 8, waitSeconds = 0 } = options
+    check(m.integer(maxPages, 1, 8) && m.integer(waitSeconds, 0, 30), 'subscription bounds')
+    let after = options.after
+    const until = performance.now() + 1000 * waitSeconds
+    let delivered = 0
+    let idle = false
+    while (delivered < maxPages) {
+      const page = await this.#eventPage({ after, limit }, idle ? until : undefined)
+      if (!page) return
+      idle = !page.more
+      if (page.events.length) {
+        delivered++
+        yield page
+        after = page.cursor
+        if (delivered === maxPages) return
+      }
+      if (idle) {
+        const remaining = until - performance.now()
+        if (remaining <= 0) return
+        await delay(Math.min(500, remaining))
+        if (performance.now() >= until) return
+      }
+    }
   }
 
   async status(cellId) {

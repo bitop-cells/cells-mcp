@@ -21,8 +21,19 @@ const step = (name, result = {}, fault = 'normal') => ({ name, result, fault })
 const read = step('sandbox_status', live)
 const empty = step('list_cells', { cells: [] })
 const listed = step('list_cells', { cells: [{ name, id }] })
+const feed = '0123456789abcdef'.repeat(2)
+const events = { mode: 'events', eventFeedId: feed }
+const eventTool = 'read_runner_events'
+const cursor = n => `${feed}.${n}`
+const eventPage = (n, events = [], more = false) => ({ cursor: cursor(n), events, more })
+const eventCall = (n, limit = 16) => ({ name: eventTool, arguments: { after: cursor(n), limit } })
+const pending = { cursor: cursor(1), at: 20, operation_id: key, action: 'create', state: 'pending', cell_id: null }
+const created = { ...pending, cursor: cursor(2), at: 10, state: 'ok', cell_id: id }
+const eventError = e => e instanceof CellsError && !(e instanceof OutcomeUnknown)
+  && !e.message.includes('FAKE_PRIVATE_DIAGNOSTIC')
 process.env.TEST_AMBIENT = 'omitted'
 process.env.CELLS_TASK_MODE = 'submit'
+process.env.CELLS_EVENT_FEED_ID = key
 
 function fixture(t) {
   const journal = mkdtempSync(join(tmpdir(), 'cells-sdk-'))
@@ -36,7 +47,7 @@ function fixture(t) {
     rmSync(journal, { recursive: true })
   })
   async function connect(steps = [], { mode, ...opts } = {}) {
-    writeFileSync(join(journal, 'plan.json'), JSON.stringify({ mode, steps }))
+    writeFileSync(join(journal, 'plan.json'), JSON.stringify({ mode, steps, feed: opts.eventFeedId }))
     const client = await Client.connect({ ...config, ...opts })
     clients.push(client)
     return client
@@ -98,6 +109,124 @@ test('invalid settings, discovery and unavailable executables', async t => {
   chmodSync(config.credentials, 0o755)
   await assert.rejects(connect(), TypeError)
   assert.deepEqual(calls(), [])
+})
+
+test('event discovery is opt-in and invalid settings never reach the peer', async t => {
+  const { connect, calls } = fixture(t)
+  const ordinary = await connect()
+  await assert.rejects(async () => ordinary.readEvents(), eventError)
+  await assert.rejects(async () => ordinary.subscribeEvents().next(), eventError)
+  for (const mode of ['missing_events', 'event_string', 'event_range']) {
+    await assert.rejects(connect([], { mode, eventFeedId: feed }), eventError)
+  }
+  for (const eventFeedId of ['', feed.slice(1), 'g'.repeat(32), feed.toUpperCase(), feed + '\n', 1]) {
+    await assert.rejects(connect([], { eventFeedId }), TypeError)
+  }
+  const c = await connect([], events)
+  for (const after of [1, key + '.1', cursor('01'), cursor('1\n'), cursor(2 ** 53)]) {
+    await assert.rejects(async () => c.readEvents({ after }), TypeError)
+  }
+  for (const limit of [0, 33, true, 1.5]) {
+    await assert.rejects(async () => c.readEvents({ limit }), TypeError)
+  }
+  for (const opts of [{ after: key + '.1' }, { limit: 0 }, { maxPages: 0 }, { maxPages: 9 },
+    { maxPages: true }, { waitSeconds: -1 }, { waitSeconds: 31 }, { waitSeconds: true }, { waitSeconds: 0.5 }]) {
+    await assert.rejects(async () => c.subscribeEvents(opts).next(), TypeError)
+  }
+  assert.deepEqual(calls(), [])
+})
+
+test('frozen event pages follow cursors even when time regresses', async t => {
+  const { connect, calls } = fixture(t)
+  const raw = eventPage(2, [pending, created])
+  const c = await connect([step(eventTool, raw), step(eventTool, eventPage(2))], events)
+  const page = await c.readEvents()
+  assert.deepEqual(page, raw)
+  assert.ok(Object.isFrozen(page) && Object.isFrozen(page.events) && page.events.every(Object.isFrozen))
+  assert.deepEqual(await c.readEvents({ after: page.cursor, limit: 32 }), eventPage(2))
+  assert.deepEqual(calls(), [eventCall(0), eventCall(2, 32)])
+})
+
+test('lazy event subscription stops at the tail or page budget', async t => {
+  const { connect, calls } = fixture(t)
+  const first = step(eventTool, eventPage(1, [pending], true))
+  const c = await connect([listed, first, listed, step(eventTool, eventPage(2, [created])),
+    step(eventTool, eventPage(2)), first], events)
+  const pages = c.subscribeEvents({ limit: 1 })
+  await c.listCells(key) // An unrelated call must run before each pull, without prefetch.
+  assert.equal((await pages.next()).value.cursor, cursor(1))
+  await c.listCells(key)
+  const rest = []
+  for await (const page of pages) rest.push(page.cursor)
+  assert.deepEqual(rest, [cursor(2)])
+  assert.equal((await c.subscribeEvents({ after: cursor(2) }).next()).done, true)
+  const capped = c.subscribeEvents({ limit: 1, maxPages: 1, waitSeconds: 30 })
+  assert.equal((await capped.next()).value.cursor, cursor(1))
+  assert.equal((await capped.next()).done, true)
+  const lookup = { name: 'list_cells', arguments: { request_id: key } }
+  assert.deepEqual(calls(), [lookup, eventCall(0, 1), lookup, eventCall(1, 1), eventCall(2), eventCall(0, 1)])
+})
+
+test('idle polls reuse the checkpoint until a page arrives', async t => {
+  const { connect, calls } = fixture(t)
+  const c = await connect([step(eventTool, eventPage(0)), step(eventTool, eventPage(1, [pending]))], events)
+  const seen = []
+  for await (const page of c.subscribeEvents({ maxPages: 1, waitSeconds: 3 })) seen.push(page.cursor)
+  assert.deepEqual(seen, [cursor(1)])
+  assert.deepEqual(calls(), [eventCall(0), eventCall(0)])
+})
+
+test('idle poll queued behind a slow command cannot start after its deadline', async t => {
+  const { connect, calls } = fixture(t)
+  const c = await connect([step(eventTool, eventPage(1, [pending])), { ...empty, fault: 'slow' }], events)
+  const pages = c.subscribeEvents({ waitSeconds: 1 })
+  assert.equal((await pages.next()).value.cursor, cursor(1))
+  const busy = c.listCells()
+  assert.equal((await pages.next()).done, true)
+  await busy
+  assert.deepEqual(calls().map(r => r.name), [eventTool, 'list_cells'])
+})
+
+test('corrupt event pages and torn frames retire the client', async t => {
+  const { connect, calls } = fixture(t)
+  const bad = [
+    eventPage(1, [{ ...pending, cell_id: id }]), eventPage(1, [{ ...pending, extra: true }]),
+    eventPage(1, [{ ...pending, cursor: key + '.1' }]),
+    eventPage(1, [pending, pending]), eventPage(2, [created]), eventPage(1, [pending, created]),
+    eventPage(3, [pending, created, { ...created, cursor: cursor(3) }]),
+    eventPage(1, [pending], true), eventPage(1),
+  ]
+  const replies = [...bad.map(raw => step(eventTool, raw)), step(eventTool, {}, 'malformed'), step(eventTool, {}, 'torn')]
+  for (const [i, reply] of replies.entries()) {
+    const c = await connect([reply, listed], events)
+    await assert.rejects(c.readEvents({ limit: 2 }), eventError, JSON.stringify(reply))
+    await assert.rejects(c.listCells(key), eventError)
+    await c.close()
+    assert.deepEqual(calls(), Array(i + 1).fill(eventCall(0, 2)))
+  }
+})
+
+test('lost event reply resumes only from an explicit checkpoint', async t => {
+  const { connect, calls } = fixture(t)
+  const c = await connect([step(eventTool, eventPage(1, [pending], true)), step(eventTool, {}, 'eof')], events)
+  const pages = c.subscribeEvents({ limit: 1 })
+  const after = (await pages.next()).value.cursor
+  await assert.rejects(pages.next(), eventError)
+  await assert.rejects(c.readEvents({ after, limit: 1 }), eventError)
+  const fresh = await connect([step(eventTool, eventPage(2, [created]))], events)
+  assert.equal((await fresh.readEvents({ after, limit: 1 })).cursor, cursor(2))
+  assert.deepEqual(calls(), [eventCall(0, 1), eventCall(1, 1), eventCall(1, 1)])
+})
+
+test('stale event cursors never reset to the beginning', async t => {
+  const { connect, calls } = fixture(t)
+  const replies = [step(eventTool, eventPage(1, [pending])),
+    step(eventTool, eventPage(2, [created]), 'tool'), step(eventTool, {}, 'rpc')]
+  for (const reply of replies) {
+    const c = await connect([reply], events)
+    await assert.rejects(c.readEvents({ after: cursor(1) }), eventError)
+  }
+  assert.deepEqual(calls(), Array(replies.length).fill(eventCall(1)))
 })
 
 test('reject stale or invalid input before sending', async t => {

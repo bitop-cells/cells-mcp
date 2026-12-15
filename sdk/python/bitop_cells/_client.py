@@ -9,9 +9,9 @@ import secrets
 import stat
 from threading import Lock
 import time
-from typing import Callable, Optional, Tuple, TypeVar, Union
+from typing import Callable, Iterator, Optional, Tuple, TypeVar, Union
 
-from . import _models as m
+from . import _events as events, _models as m
 from ._models import Arch, Assessment, Assignment, Cell, Deletion, Download, Image, Output, Size, Upload
 from ._stdio import Failure, Transport
 
@@ -33,7 +33,7 @@ _REQUIRED = {
     "delete_cell": _TARGET,
 }
 _OPTIONAL = {"list_cells": "request_id", "create_cell": "image arch class network"}
-_READS = {"preview_cell", "list_cells", "sandbox_status", "download_file"}
+_READS = {"preview_cell", "list_cells", "sandbox_status", "download_file", events.TOOL}
 
 
 def request_id() -> str:
@@ -64,21 +64,33 @@ class OutcomeUnknown(CellsError):
         self.args = (f"{operation} outcome unknown ({kind}). Reconcile before further changes.",)
 
 
-def _check_tools(tools: list) -> None:
+def _check_tools(tools: list, subscribed: bool) -> None:
     found = {}
     for tool in tools:
         m.require(type(tool) is dict and type(tool.get("name")) is str)
         name = tool["name"]
         m.require(name not in found)
         found[name] = tool.get("inputSchema")
-    for tool, required in _REQUIRED.items():
+    expected = dict(_REQUIRED)
+    if subscribed:
+        expected[events.TOOL] = "after limit"
+    for tool, required in expected.items():
         schema = found.get(tool)
         if type(schema) is not dict or schema.get("type") != "object":
             raise ValueError("Invalid tool schema")
         props, keys = schema.get("properties"), schema.get("required", [])
         names = set(required.split())
         m.require(type(keys) is list and len(keys) == len(names) and set(keys) == names)
-        m.require(type(props) is dict and names.union(_OPTIONAL.get(tool, "").split()) <= props.keys())
+        if type(props) is not dict:
+            raise ValueError("Invalid tool properties")
+        m.require(names.union(_OPTIONAL.get(tool, "").split()) <= props.keys())
+        if tool == events.TOOL:
+            m.require(props.keys() == names and schema.get("additionalProperties") is False)
+            after, limit = props["after"], props["limit"]
+            m.require(type(after) is dict and after.get("type") == "string")
+            m.require(type(limit) is dict and limit.get("type") == "integer"
+                      and type(limit.get("minimum")) in (int, float)
+                      and limit["minimum"] == 1 and limit.get("maximum") == 32)
 
 
 def _directory(path: Path) -> os.stat_result:
@@ -105,7 +117,7 @@ class Client:
     """Connect to a local cells-mcp launcher. Use as a context manager."""
 
     def __init__(self, *, executable: PathArg, address: str, runner: str, credentials: PathArg,
-                 journal: PathArg, timeout: float = 180):
+                 journal: PathArg, timeout: float = 180, event_feed_id: Optional[str] = None):
         m.require(m.matches(m.LABEL, runner) and runner != "operator", "runner")
         m.require(type(timeout) in (int, float) and 0 < timeout <= 3600 and math.isfinite(timeout),
                   "timeout")
@@ -120,6 +132,10 @@ class Client:
         env = {"PATH": os.defpath, "CELLS_API_ADDRESS": address,
                "CELLS_RUNNER_PRINCIPAL": runner, "CELLS_RUNNER_DIR": str(bundle),
                "CELLS_COMPUTE_DIR": str(directory)}
+        if event_feed_id is not None:
+            m.require(m.matches(m.REQUEST_ID, event_feed_id), "event_feed_id")
+            env["CELLS_EVENT_FEED_ID"] = event_feed_id
+        self._feed = event_feed_id
         self._runner = runner
         self._pid = os.getpid()
         self._lock = Lock()
@@ -130,7 +146,7 @@ class Client:
         except Failure as error:
             raise CellsError("connect", error.kind) from None
         try:
-            _check_tools(self._transport.tools)
+            _check_tools(self._transport.tools, self._feed is not None)
         except (ValueError, TypeError, KeyError):
             self.close()
             raise CellsError("connect", "incompatible launcher") from None
@@ -226,6 +242,63 @@ class Client:
             m.require(m.matches(m.REQUEST_ID, request_id), "request_id")
         return self._call("list_cells", {"request_id": request_id} if request_id else {},
                           lambda r: m.assignments(r, self._runner, request_id))
+
+    def read_events(self, after: Optional[str] = None, *, limit: int = 16) -> events.EventPage:
+        """Read once from a saved cursor. Omit it to start at enrollment."""
+        page = self._event_page(after, limit)
+        assert page is not None
+        return page
+
+    def _event_page(self, after: Optional[str], limit: int,
+                    idle_until: Optional[float] = None) -> Optional[events.EventPage]:
+        self._check_pid()
+        feed = self._feed
+        if feed is None:
+            raise CellsError(events.TOOL, "not configured")
+        cursor = feed + ".0" if after is None else after
+        offset = events.position(feed, cursor)
+        m.require(m.number(limit, 1, 32), "page size")
+        remaining = -1.0 if idle_until is None else max(0.0, idle_until - time.monotonic())
+        if not self._lock.acquire(timeout=remaining):
+            return None
+        try:
+            if idle_until is not None and time.monotonic() >= idle_until:
+                return None
+            return self._invoke(events.TOOL, {"after": cursor, "limit": limit},
+                                lambda raw: events.decode(raw, feed, offset, limit))
+        finally:
+            self._lock.release()
+
+    def subscribe_events(self, after: Optional[str] = None, *, limit: int = 16,
+                         max_pages: int = 8, wait_seconds: int = 0) -> Iterator[events.EventPage]:
+        """Yield nonempty pages. Persist each cursor after processing the page.
+
+        An optional wait keeps pulling at the tail for a bounded interval.
+        A failed read raises immediately and leaves the caller's checkpoint intact.
+        """
+        m.require(m.number(max_pages, 1, 8), "page count")
+        m.require(m.number(wait_seconds, 0, 30), "wait_seconds")
+        until = time.monotonic() + wait_seconds
+        delivered = 0
+        idle = False
+        while delivered < max_pages:
+            page = self._event_page(after, limit, until if idle else None)
+            if page is None:
+                return
+            idle = not page.more
+            after = page.cursor
+            if page.events:
+                delivered += 1
+                yield page
+                if delivered == max_pages:
+                    return
+            if idle:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.5, remaining))
+                if time.monotonic() >= until:
+                    return
 
     def status(self, cell_id: str) -> Cell:
         m.require(m.matches(m.CELL_ID, cell_id), "cell_id")

@@ -135,6 +135,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "events")]
+    events: Option<sandbox::EventSource>,
     #[cfg(feature = "secrets")]
     secrets: Option<sandbox::SecretSource>,
     #[cfg(feature = "snapshots")]
@@ -158,6 +160,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "events")]
+            events: None,
             #[cfg(feature = "secrets")]
             secrets: None,
             #[cfg(feature = "snapshots")]
@@ -198,6 +202,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "events")]
+                let tools = if self.events.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::event_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "secrets")]
                 let tools = if self.secrets.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::secret_tools()
@@ -336,6 +346,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.into_string().map_err(|_| "invalid task mode"))
         .transpose()?;
     let launch = mode(&args, selected.as_deref())?;
+    if env::var_os("CELLS_EVENT_FEED_ID").is_some()
+        && (!cfg!(feature = "events")
+            || launch != Mode::Local
+            || env::var_os("CELLS_COMPUTE_DIR").is_none())
+    {
+        return Err(
+            "Event delivery requires an events build and dedicated compute launcher".into(),
+        );
+    }
     #[cfg(feature = "sandbox")]
     let sandbox_dir = env::var_os("CELLS_SANDBOX_DIR").map(PathBuf::from);
     #[cfg(feature = "sandbox")]
@@ -365,6 +384,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(project::worker::Shutdown::install)
         .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "events")]
+    let events = sandbox::EventSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "secrets")]
     let secrets = sandbox::SecretSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "snapshots")]
@@ -419,6 +440,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "events")]
+        events,
         #[cfg(feature = "secrets")]
         secrets,
         #[cfg(feature = "snapshots")]
@@ -437,6 +460,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..tools
     };
+    #[cfg(feature = "events")]
+    if let Some(source) = &tools.events {
+        let session = tools
+            .sandbox
+            .as_ref()
+            .filter(|s| source.allowed(s))
+            .ok_or("Expected the configured event subscriber")?;
+        source.current(session, &controller).await?;
+    }
     #[cfg(feature = "secrets")]
     if let Some(source) = &tools.secrets {
         if !tools.sandbox.as_ref().is_some_and(|s| source.allowed(s)) {
@@ -587,6 +619,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "events")]
+                    events: None,
                     #[cfg(feature = "secrets")]
                     secrets: None,
                     #[cfg(feature = "snapshots")]

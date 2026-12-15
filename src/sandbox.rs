@@ -4,6 +4,8 @@ use super::*;
 mod compute;
 #[cfg(feature = "cache")]
 pub(crate) use compute::CacheSource;
+#[cfg(feature = "events")]
+pub(crate) use compute::events::Source as EventSource;
 #[cfg(feature = "secrets")]
 pub(crate) use compute::secrets::Source as SecretSource;
 #[cfg(feature = "snapshots")]

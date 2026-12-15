@@ -201,6 +201,12 @@ class Transport:
             kind = "transport"
         except (ValueError, TypeError, OverflowError, RecursionError):
             kind = "protocol"
+        except Failure:
+            raise
+        except Exception:
+            # Preserve the send boundary on exceptions from Python signal
+            # handlers. Process-control exceptions still propagate unchanged.
+            kind = "interrupted"
         self.close()
         raise Failure(kind, sent)
 

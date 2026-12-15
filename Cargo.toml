@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+events = ["sandbox", "cells-core/events"]
 handoff = ["dep:getrandom", "dep:sha2", "dep:schemars", "dep:serde", "dep:rustix", "rustix/process", "cells-core/handoff"]
 project-reader = ["dep:sha2", "dep:schemars", "dep:serde", "dep:rustix", "rustix/process", "cells-core/project-reader"]
 secrets = ["sandbox", "cells-core/secrets"]

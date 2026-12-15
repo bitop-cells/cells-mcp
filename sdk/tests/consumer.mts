@@ -29,7 +29,21 @@ async function use(config: Config) {
   }
 }
 
+async function read(api: Client, after: string): Promise<string> {
+  const first = await api.readEvents({ after, limit: 4 })
+  let cursor = first.cursor
+  for await (const page of api.subscribeEvents({ after: cursor, maxPages: 2 })) {
+    cursor = page.cursor
+  }
+  return cursor
+}
+void read
+
 async function invalid(api: Client, cell: Cell) {
+  // @ts-expect-error Positions are scoped strings.
+  await api.readEvents({ after: 1 })
+  // @ts-expect-error Callers cannot select a different runner.
+  await api.subscribeEvents({ runner: 'other' }).next()
   // @ts-expect-error Launch requires a saved request ID.
   await api.create()
   // @ts-expect-error No implicit network expansion.

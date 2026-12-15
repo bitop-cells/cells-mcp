@@ -4,6 +4,8 @@ mod binary;
 #[cfg(feature = "cache")]
 pub(crate) use binary::cache::Source as CacheSource;
 mod connections;
+#[cfg(feature = "events")]
+pub(crate) mod events;
 #[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 mod grant;
 mod inspect;

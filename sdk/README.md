@@ -116,6 +116,28 @@ Catch `OutcomeUnknown` first because it is a subclass of `CellsError`.
 Never retry an uncertain change, even with another ID. A timeout, process
 interruption or client exit cannot cancel work already dispatched.
 
+## Subscribe to runner events
+
+The disposable `events` build adds one opt-in read. Supply the enrolled
+feed ID in `event_feed_id` (Python) or `eventFeedId` (Node) when connecting.
+Use `read_events(after, limit=16)` or `readEvents({ after, limit: 16 })`
+for one page. Omitting `after` starts at enrollment. A cursor belongs to
+one feed. Preserve the full string.
+
+`subscribe_events` and `subscribeEvents` yield immutable, nonempty pages
+one at a time. The maximum is eight pages per iteration, with 1–32 events
+per page. Use `max_pages` or `maxPages` to lower that bound. By default
+iteration stops at the current tail. A positive `wait_seconds` or
+`waitSeconds` up to 30 allows another poll every half second during that
+window. A call already in progress has its own RPC timeout.
+
+Process the events in cursor order and commit the page cursor with your
+work. On `CellsError`, reconnect with the last committed cursor. A read
+does not replay a mutation. Repeated reads can return the same events.
+Use the event cursor for deduplication and `operation_id` only to pair
+transitions inside the feed. The original operation receipts still
+govern recovery.
+
 ## Verify the packages
 
 From `cells-mcp`, install the locked TypeScript compiler with
