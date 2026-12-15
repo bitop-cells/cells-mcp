@@ -36,7 +36,127 @@ const UNCERTAIN: &str =
 const JOURNAL: &str =
     "Sandbox journal unavailable or request already recorded. Check status before continuing.";
 const MISMATCH: &str =
-    "Cell identity, generation, configuration or lease changed. Reconcile before continuing.";
+    "configuration_changed: Cell configuration drifted unexpectedly. Reconcile before continuing.";
+const DEFAULT_LOCK_WAIT_MS: u64 = 5_000;
+const MAX_LOCK_WAIT_MS: u64 = 30_000;
+const LOCK_POLL_MS: u64 = 20;
+
+pub(super) fn err_cell_not_found(cell_id: &str) -> String {
+    json!({
+        "code": "cell_not_found",
+        "cell_id": cell_id,
+        "message": format!(
+            "Cell {cell_id} no longer exists or was deleted on the controller. Call list_cells to reconcile active Cells."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_cell_stopped(cell_id: &str, state: &str, generation: u64) -> String {
+    json!({
+        "code": "cell_stopped",
+        "cell_id": cell_id,
+        "state": state,
+        "generation": generation,
+        "message": format!(
+            "Cell {cell_id} (generation {generation}) is currently {state}. Call start_cell first before running commands or accessing files."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_cell_running(cell_id: &str, generation: u64) -> String {
+    json!({
+        "code": "cell_already_running",
+        "cell_id": cell_id,
+        "generation": generation,
+        "message": format!(
+            "Cell {cell_id} (generation {generation}) is already running. Call sandbox_status to inspect current state."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_stale_generation(cell_id: &str, expected: u64, actual: u64) -> String {
+    json!({
+        "code": "stale_generation",
+        "cell_id": cell_id,
+        "expected_generation": expected,
+        "actual_generation": actual,
+        "message": format!(
+            "Cell {cell_id} generation changed (expected {expected}, actual {actual}). Call sandbox_status to refresh state before retrying."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_lease_expired(cell_id: &str, expires_at: u64) -> String {
+    json!({
+        "code": "lease_expired",
+        "cell_id": cell_id,
+        "expires_at": expires_at,
+        "message": format!(
+            "Cell {cell_id} lease has expired (expires_at={expires_at}). Create a new Cell or call list_cells to reconcile."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_configuration_changed(detail: &str) -> String {
+    json!({
+        "code": "configuration_changed",
+        "detail": detail,
+        "message": format!(
+            "Cell configuration drifted unexpectedly ({detail}). Call sandbox_status to reconcile before continuing."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn err_cell_busy(waited: Duration) -> String {
+    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    let retry_after_ms = waited_ms.clamp(100, 2_000);
+    json!({
+        "code": "cell_busy",
+        "retry_after_ms": retry_after_ms,
+        "message": format!(
+            "Another operation is currently running on this Cell and did not finish within {waited_ms}ms. Retry after {retry_after_ms}ms or run tool calls sequentially."
+        ),
+    })
+    .to_string()
+}
+
+pub(super) fn valid_cell_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !(1..=63).contains(&bytes.len()) {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn lock_wait_budget_from(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCK_WAIT_MS)
+        .min(MAX_LOCK_WAIT_MS);
+    Duration::from_millis(ms)
+}
+
+fn lock_wait_budget() -> Duration {
+    lock_wait_budget_from(env::var("CELLS_LOCK_WAIT_MS").ok().as_deref())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMeta {
+    name: String,
+}
 
 pub(super) struct Session {
     dir: PathBuf,
@@ -48,6 +168,9 @@ pub(super) struct Session {
 #[serde(deny_unknown_fields)]
 struct Cell {
     id: String,
+    /// Optional human-friendly label assigned at create_cell time and stored in local sandbox metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     generation: u64,
     state: String,
     image: String,
@@ -79,6 +202,10 @@ struct Create {
     /// Lease in seconds, measured from launch. No automatic renewal.
     #[schemars(range(min = 15, max = 3600))]
     ttl: u32,
+    /// Optional human-friendly label (1..=63 chars matching [a-z0-9][a-z0-9._-]*), stored in local sandbox metadata.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 63))]
+    name: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -126,44 +253,71 @@ fn valid_command(args: &Command) -> bool {
         && !args.command.contains('\0')
 }
 
+fn check_terminal_state(v: &Value) -> Result<(), String> {
+    let raw_id = v["id"].as_str().unwrap_or("unknown");
+    match v["state"].as_str() {
+        Some("deleted") => Err(err_cell_not_found(raw_id)),
+        Some("expired") => Err(err_lease_expired(
+            raw_id,
+            v["expires_at"].as_u64().unwrap_or(0),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn verified(v: &Value, name: &str, ttl: u32) -> Result<Cell, String> {
+    check_terminal_state(v)?;
     if v["image"] != "ubuntu:24.04"
         || v["vcpu"] != 1
         || v["memory_mib"] != 1024
         || v["disk_mib"] != 4096
     {
-        return Err(MISMATCH.into());
+        return Err(err_configuration_changed(
+            "image or resource allocation drifted",
+        ));
     }
     identity(v, name, ttl, false)
 }
 
 fn identity(v: &Value, name: &str, ttl: u32, multi: bool) -> Result<Cell, String> {
-    let (id, generation) = job::target(v, name).ok_or(MISMATCH)?;
-    let expires_at = v["expires_at"].as_u64().ok_or(MISMATCH)?;
+    check_terminal_state(v)?;
+    let (id, generation) = job::target(v, name)
+        .ok_or_else(|| err_configuration_changed("cell identity or name mismatch"))?;
+    let expires_at = v["expires_at"]
+        .as_u64()
+        .ok_or_else(|| err_configuration_changed("missing expires_at"))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| MISMATCH)?
+        .map_err(|_| err_configuration_changed("system clock unavailable"))?
         .as_secs();
     let state = v["state"]
         .as_str()
-        .filter(|v| matches!(*v, "running" | "stopped"))
-        .ok_or(MISMATCH)?;
+        .filter(|v| matches!(*v, "running" | "stopped" | "suspended"))
+        .ok_or_else(|| err_configuration_changed("unexpected cell state"))?;
     let network = v["network"]
         .as_str()
         .filter(|v| *v == "none" || (multi && matches!(*v, "internet" | "project")))
-        .ok_or(MISMATCH)?;
+        .ok_or_else(|| err_configuration_changed("network mode mismatch"))?;
+    if expires_at <= now {
+        return Err(err_lease_expired(id, expires_at));
+    }
     if v["max_run_seconds"].as_u64() != Some(u64::from(ttl))
         || !(15..=3600).contains(&ttl)
-        || expires_at <= now
         || expires_at > now + u64::from(ttl) + 5
     {
-        return Err(MISMATCH.into());
+        return Err(err_configuration_changed(
+            "lease duration or max_run_seconds mismatch",
+        ));
     }
     Ok(Cell {
         id: id.to_owned(),
+        name: None,
         generation,
         state: state.into(),
-        image: v["image"].as_str().ok_or(MISMATCH)?.into(),
+        image: v["image"]
+            .as_str()
+            .ok_or_else(|| err_configuration_changed("missing image"))?
+            .into(),
         network: network.into(),
         expires_at,
         max_run_seconds: ttl,
@@ -173,6 +327,20 @@ fn identity(v: &Value, name: &str, ttl: u32, multi: bool) -> Result<Cell, String
         #[cfg(feature = "containers")]
         limits: None,
     })
+}
+
+fn check_running(cell: &Cell, expected_generation: u64) -> Result<(), String> {
+    if cell.generation != expected_generation {
+        return Err(err_stale_generation(
+            &cell.id,
+            expected_generation,
+            cell.generation,
+        ));
+    }
+    if cell.state != "running" {
+        return Err(err_cell_stopped(&cell.id, &cell.state, cell.generation));
+    }
+    Ok(())
 }
 
 impl Session {
@@ -211,12 +379,77 @@ impl Session {
         })
     }
     // Hold across each read or mutation, including competing stdio processes.
-    fn lock(&self) -> Result<File, String> {
-        job::private(&self.dir).map_err(|_| JOURNAL)?;
-        let f = File::open(&self.dir).map_err(|_| JOURNAL)?;
-        f.try_lock()
-            .map_err(|_| "Sandbox busy or lock unavailable")?;
-        Ok(f)
+    // Bounded queueing serializes brief parallel tool calls on the same Cell.
+    fn try_lock_once(&self) -> Result<Result<File, std::fs::TryLockError>, String> {
+        job::private(&self.dir).map_err(|_| JOURNAL.to_owned())?;
+        let f = File::open(&self.dir).map_err(|_| JOURNAL.to_owned())?;
+        match f.try_lock() {
+            Ok(()) => Ok(Ok(f)),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    #[cfg(all(
+        test,
+        any(feature = "suspend", feature = "schedules", feature = "renewal")
+    ))]
+    pub(super) fn try_lock_now(&self) -> Result<File, String> {
+        match self.try_lock_once()? {
+            Ok(f) => Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) => Err(err_cell_busy(Duration::ZERO)),
+            Err(std::fs::TryLockError::Error(_)) => Err(JOURNAL.into()),
+        }
+    }
+
+    async fn lock_with_wait(&self, budget: Duration) -> Result<File, String> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let poll = Duration::from_millis(LOCK_POLL_MS);
+        loop {
+            match self.try_lock_once()? {
+                Ok(f) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(err_cell_busy(budget));
+                    }
+                    tokio::time::sleep(poll.min(deadline - now)).await;
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Err(JOURNAL.into()),
+            }
+        }
+    }
+
+    async fn lock(&self) -> Result<File, String> {
+        self.lock_with_wait(lock_wait_budget()).await
+    }
+
+    fn meta_dir(&self) -> &std::path::Path {
+        match &self.scope {
+            compute::Scope::Cell { .. } => self.dir.parent().unwrap_or(&self.dir),
+            compute::Scope::Single | compute::Scope::Runner => &self.dir,
+        }
+    }
+
+    pub(super) fn save_local_name(&self, cell_id: &str, name: &str) -> Result<(), String> {
+        if !job::valid_id(cell_id) || !valid_cell_name(name) {
+            return Err("Invalid Cell ID or name".into());
+        }
+        let dir = self.meta_dir();
+        job::private(dir).map_err(|_| JOURNAL)?;
+        let bytes = serde_json::to_vec(&LocalMeta {
+            name: name.to_owned(),
+        })
+        .map_err(|_| JOURNAL)?;
+        job::persist(dir, &format!("meta-{cell_id}.json"), &bytes).map_err(|_| JOURNAL.into())
+    }
+
+    pub(super) fn local_name(&self, cell_id: &str) -> Option<String> {
+        if !job::valid_id(cell_id) {
+            return None;
+        }
+        let bytes = fs::read(self.meta_dir().join(format!("meta-{cell_id}.json"))).ok()?;
+        let meta: LocalMeta = serde_json::from_slice(&bytes).ok()?;
+        valid_cell_name(&meta.name).then_some(meta.name)
     }
     fn record(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
         job::persist(
@@ -264,9 +497,7 @@ impl Session {
     }
     async fn running(&self, remote: &Remote, generation: u64) -> Result<Cell, String> {
         let cell = self.current(remote).await?;
-        if cell.state != "running" || generation != cell.generation {
-            return Err(MISMATCH.into());
-        }
+        check_running(&cell, generation)?;
         Ok(cell)
     }
 
@@ -281,8 +512,22 @@ impl Session {
         } else {
             ("stop", "running", "stopped")
         };
-        if cell.id != target.cell_id || cell.generation != target.generation || cell.state != from {
-            return Err(MISMATCH.into());
+        if cell.id != target.cell_id {
+            return Err(err_cell_not_found(&target.cell_id));
+        }
+        if cell.generation != target.generation {
+            return Err(err_stale_generation(
+                &cell.id,
+                target.generation,
+                cell.generation,
+            ));
+        }
+        if cell.state != from {
+            return Err(if start && cell.state == "running" {
+                err_cell_running(&cell.id, cell.generation)
+            } else {
+                err_cell_stopped(&cell.id, &cell.state, cell.generation)
+            });
         }
         if start && !self.network_authorized(&cell.network) {
             return Err(match cell.network.as_str() {
@@ -301,10 +546,12 @@ impl Session {
     }
 
     fn verify_transition(&self, reply: &Value, name: &str, expected: &Cell) -> Result<(), String> {
+        let mut expected_wire = expected.clone();
+        expected_wire.name = None;
         if self
             .verify_reply(reply, name, expected.max_run_seconds)
             .map_err(|_| UNCERTAIN)?
-            != *expected
+            != expected_wire
         {
             return Err(UNCERTAIN.into());
         }
@@ -328,7 +575,7 @@ impl Session {
         target: Target,
         start: bool,
     ) -> Result<Json<Cell>, String> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.current(remote).await?;
         let (verb, next) = self.check_transition(&cell, &target, start)?;
         if self.should_quiesce(&cell, start) {
@@ -366,38 +613,59 @@ impl Session {
             .header("host", NAME)
             .body(Full::new(Bytes::new()))
             .map_err(|_| MISMATCH)?;
-        let v = remote
-            .send(req, 15)
-            .await
-            .map_err(|_| "Cannot confirm Cell or current ownership")?;
+        let v = remote.send(req, 15).await.map_err(|status| {
+            if status == hyper::StatusCode::NOT_FOUND {
+                err_cell_not_found(&r.cell.id)
+            } else {
+                "Cannot confirm Cell or current ownership".into()
+            }
+        })?;
         let observed = verified(&v, &r.name, r.cell.max_run_seconds)?;
-        self.check_boot(r, observed)
+        let mut cell = self.check_boot(r, observed)?;
+        if cell.name.is_none() {
+            cell.name = self.local_name(&cell.id);
+        }
+        Ok(cell)
     }
 
     fn check_boot(&self, mut r: Receipt, observed: Cell) -> Result<Cell, String> {
-        let next = observed.generation.checked_add(1).ok_or(MISMATCH)?;
+        let next = observed.generation.checked_add(1).ok_or_else(|| {
+            err_stale_generation(&observed.id, r.cell.generation, observed.generation)
+        })?;
         if self
             .dir
             .join(format!("boot-{next}.json"))
             .try_exists()
             .map_err(|_| JOURNAL)?
         {
-            return Err(MISMATCH.into());
+            return Err(err_stale_generation(
+                &observed.id,
+                next,
+                observed.generation,
+            ));
         }
+        let local_name = r.cell.name.take();
         // Only an acknowledged start can authorize a different boot.
         if observed.generation > 1 {
             let marker = fs::read(self.dir.join(format!("boot-{}.json", observed.generation)))
-                .map_err(|_| MISMATCH)?;
-            let boot: Cell = serde_json::from_slice(&marker).map_err(|_| MISMATCH)?;
+                .map_err(|_| {
+                    err_stale_generation(&observed.id, r.cell.generation, observed.generation)
+                })?;
+            let mut boot: Cell = serde_json::from_slice(&marker)
+                .map_err(|_| err_configuration_changed("corrupt local boot marker"))?;
+            boot.name = None;
             r.cell.generation = observed.generation;
             if boot != r.cell {
-                return Err(MISMATCH.into());
+                return Err(err_configuration_changed("boot marker mismatch"));
             }
         }
         r.cell.state.clone_from(&observed.state);
         if observed != r.cell {
-            return Err(MISMATCH.into());
+            return Err(err_configuration_changed(
+                "image, network, resources or lease drifted",
+            ));
         }
+        r.cell.name = local_name;
         Ok(r.cell)
     }
 }
@@ -426,8 +694,13 @@ impl Cells {
         &self,
         Parameters(input): Parameters<Create>,
     ) -> Result<Json<Cell>, String> {
+        if input.name.as_deref().is_some_and(|n| !valid_cell_name(n)) {
+            return Err(
+                "Invalid Cell name: use 1..=63 characters matching [a-z0-9][a-z0-9._-]*".into(),
+            );
+        }
         let session = self.sandbox()?;
-        let _lock = session.lock()?;
+        let _lock = session.lock().await?;
         if !(15..=3600).contains(&input.ttl) {
             return Err("Lease must be 15 through 3600 seconds".into());
         }
@@ -442,9 +715,15 @@ impl Cells {
         let v = job::mutate(&self.controller, Request::post("/v1/cells"), &key, spec)
             .await
             .map_err(String::from)?;
-        let cell = verified(&v, &name, input.ttl).map_err(|_| UNCERTAIN)?;
+        let mut cell = verified(&v, &name, input.ttl).map_err(|_| UNCERTAIN)?;
         if cell.generation != 1 || cell.state != "running" {
             return Err(UNCERTAIN.into());
+        }
+        if let Some(display_name) = input.name {
+            session
+                .save_local_name(&cell.id, &display_name)
+                .map_err(|_| UNCERTAIN)?;
+            cell.name = Some(display_name);
         }
         let receipt = Receipt {
             runner: session.runner.clone(),
@@ -463,7 +742,7 @@ impl Cells {
     )]
     async fn sandbox_status(&self, Parameters(_): Parameters<Empty>) -> Result<Json<Cell>, String> {
         let session = self.sandbox()?;
-        let _lock = session.lock()?;
+        let _lock = session.lock().await?;
         session.current(&self.controller).await.map(Json)
     }
 
@@ -571,7 +850,7 @@ impl Session {
                     .into(),
             );
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, args.generation).await?;
         let key = self.command_key(&cell.id, &args.command_id)?;
         self.record(
@@ -599,10 +878,17 @@ impl Session {
 
 impl Session {
     async fn delete_cell(&self, remote: &Remote, args: Target) -> Result<Json<Removed>, String> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.current(remote).await?;
-        if cell.id != args.cell_id || cell.generation != args.generation {
-            return Err(MISMATCH.into());
+        if cell.id != args.cell_id {
+            return Err(err_cell_not_found(&args.cell_id));
+        }
+        if cell.generation != args.generation {
+            return Err(err_stale_generation(
+                &cell.id,
+                args.generation,
+                cell.generation,
+            ));
         }
         let key = job::key().map_err(|_| JOURNAL)?;
         self.record(

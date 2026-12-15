@@ -32,6 +32,9 @@ struct Probe {
 
 #[derive(Serialize, schemars::JsonSchema, Debug)]
 struct Resources {
+    /// Optional human-friendly label stored locally for this Cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     cpus: u32,
     memory_kib: u64,
     available_memory_kib: u64,
@@ -49,6 +52,7 @@ fn parse(value: &str) -> Result<Resources, String> {
             .ok_or(INVALID)
     };
     let result = Resources {
+        name: None,
         cpus: number()?.try_into().map_err(|_| INVALID)?,
         memory_kib: number()?,
         available_memory_kib: number()?,
@@ -102,7 +106,9 @@ impl Cells {
         let data = self
             .process_command(&i.cell_id, i.generation, internal()?, INSPECT.into())
             .await?;
-        parse(&data).map(Json)
+        let mut resources = parse(&data)?;
+        resources.name = self.sandbox()?.local_name(&i.cell_id);
+        Ok(Json(resources))
     }
 
     #[tool(
@@ -155,6 +161,10 @@ mod tests {
                 .available_disk_kib,
             30
         );
+        let mut r = parse(&format!("{header}1 init\n")).unwrap();
+        assert!(json!(r).get("name").is_none());
+        r.name = Some("web-dev".into());
+        assert_eq!(json!(r)["name"], "web-dev");
         for bad in ["1\n2\n3\n4\n3\n", "1\n2\n2\n2\n3\n", "1\n2\n2\n2\n3", "x"] {
             assert!(parse(bad).is_err());
         }

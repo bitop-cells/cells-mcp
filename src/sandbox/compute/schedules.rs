@@ -309,7 +309,7 @@ impl Cells {
             return Err(INVALID.into());
         }
         let remote = &self.controller;
-        let _runner_lock = runner.lock().map_err(|_| RECOVER)?;
+        let _runner_lock = runner.lock().await.map_err(|_| RECOVER)?;
         let before = source.current(runner, remote).await?;
         if !change.reviewed(&before) {
             return Err(CHANGED.into());
@@ -325,7 +325,7 @@ impl Cells {
                 .bind(remote, &plan.cell_id)
                 .await
                 .map_err(|_| TARGET)?;
-            let lock = bound.lock().map_err(|_| TARGET)?;
+            let lock = bound.lock().await.map_err(|_| TARGET)?;
             let cell = bound.current_compute(remote).await.map_err(|_| TARGET)?;
             if !matches_cell(source, plan, &bound, &cell) || !before.can_start(now()) {
                 return Err(TARGET.into());
@@ -371,7 +371,7 @@ impl Cells {
         Parameters(_): Parameters<Args<Empty>>,
     ) -> Result<Json<Status>, String> {
         let (source, runner) = Source::from_tools(&self.tools)?;
-        let _lock = runner.lock().map_err(|_| UNAVAILABLE)?;
+        let _lock = runner.lock().await.map_err(|_| UNAVAILABLE)?;
         source.current(runner, &self.controller).await.map(Json)
     }
 

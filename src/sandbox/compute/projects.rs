@@ -222,7 +222,7 @@ impl Cells {
     ) -> Result<Json<Projects>, String> {
         let session = self.sandbox()?;
         let (request_id, change) = input.validate()?;
-        let _lock = session.lock()?;
+        let _lock = session.lock().await?;
         let inventory = session.authorize_projects(&self.controller).await?;
         if !members_in_inventory(&change.members, &inventory) {
             return Err(PROJECT_INVENTORY.into());

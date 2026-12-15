@@ -419,7 +419,7 @@ impl Cells {
     ) -> Result<Json<ConnectionState>, String> {
         let session = self.sandbox()?;
         let action = wire.action().ok_or(CONNECTION_INPUT)?;
-        let _lock = session.lock()?;
+        let _lock = session.lock().await?;
         let (inventory, projects) = session
             .authorize_connections(&self.controller, action)
             .await?;

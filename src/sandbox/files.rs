@@ -43,7 +43,7 @@ impl Session {
         {
             return Err("Invalid file name, command label or UTF-8 data (maximum 16 KiB)".into());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, input.generation).await?;
         let guest = job::Guest {
             remote,
@@ -71,7 +71,7 @@ impl Session {
         if !project::basename(&input.name) {
             return Err("Provide a plain filename".into());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, input.generation).await?;
         let guest = job::Guest {
             remote,

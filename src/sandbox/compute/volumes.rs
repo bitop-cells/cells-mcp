@@ -185,12 +185,12 @@ impl Cells {
             return Err(INVALID.into());
         }
         let bound = runner.bind(&self.controller, &input.cell_id).await?;
-        let _cell_lock = bound.lock()?;
+        let _cell_lock = bound.lock().await?;
         let cell = bound
             .current_compute_on(&self.controller, Some("arm64"))
             .await?;
         let change = input.change(&bound, &cell)?;
-        let _runner_lock = runner.lock()?;
+        let _runner_lock = runner.lock().await?;
         let current = source.current(&self.controller).await?;
         let key = input.request_id.as_str();
         record_intent(runner, &current, action, &change, key)?;
@@ -223,7 +223,7 @@ impl Cells {
     )]
     async fn cell_volume(&self, Parameters(_): Parameters<Empty>) -> Result<Json<Volume>, String> {
         let (runner, source) = self.volume_source()?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         runner.authorize(&self.controller).await?;
         source.current(&self.controller).await.map(Json)
     }
@@ -302,6 +302,7 @@ mod tests {
             .as_secs();
         Cell {
             id: CELL.into(),
+            name: None,
             generation: 2,
             state: "stopped".into(),
             image: "ubuntu:24.04".into(),

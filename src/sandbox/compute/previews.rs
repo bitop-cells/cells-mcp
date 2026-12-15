@@ -209,9 +209,9 @@ impl Cells {
         let req = input.request()?;
         let runner = self.sandbox()?;
         let bound = runner.bind(&self.controller, &input.cell_id).await?;
-        let _cell_lock = bound.lock()?;
+        let _cell_lock = bound.lock().await?;
         let cell = bound.running(&self.controller, input.generation).await?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         bound.verify_preview_cell(&cell, &input, now_secs().ok_or(MISMATCH)?)?;
         runner.record_preview_intent(&input.request_id, &input.request_id)?;
         let reply = self
@@ -244,7 +244,7 @@ impl Cells {
         if !runner.multi() {
             return Err(MISMATCH.into());
         }
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         runner.authorize(&self.controller).await?;
         runner.record_preview_intent(&input.preview_id, &input.request_id)?;
         let reply = self
@@ -444,6 +444,7 @@ mod tests {
         };
         let cell = Cell {
             id: CELL_ID.into(),
+            name: None,
             generation: 2,
             state: "running".into(),
             image: "ubuntu:24.04".into(),

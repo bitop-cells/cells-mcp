@@ -238,9 +238,9 @@ impl Cells {
         let req = input.request()?;
         let runner = self.lifecycle_runner()?;
         let bound = runner.bind(&self.controller, &input.cell_id).await?;
-        let _cell_lock = bound.lock()?;
+        let _cell_lock = bound.lock().await?;
         let cell = bound.current_compute(&self.controller).await?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         bound.verify_lifecycle_cell(&cell, &input, now_secs().ok_or(MISMATCH)?)?;
         runner.record_lifecycle_intent(&input.request_id, &input.request_id)?;
         let reply = self
@@ -270,7 +270,7 @@ impl Cells {
         let input = args.0;
         let req = input.request()?;
         let runner = self.lifecycle_runner()?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         runner.authorize(&self.controller).await?;
         runner.record_lifecycle_intent(&input.approval_id, &input.request_id)?;
         let reply = self
@@ -448,6 +448,7 @@ mod tests {
         let owner = session(bound(CELL));
         let cell = Cell {
             id: CELL.into(),
+            name: None,
             generation: 2,
             state: "stopped".into(),
             image: "ubuntu:24.04".into(),

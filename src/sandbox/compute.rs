@@ -103,6 +103,10 @@ struct Provision {
     memory_mib: Option<u32>,
     #[schemars(range(min = 1, max = 4))]
     disk_gib: Option<u32>,
+    /// Optional human-friendly label (1..=63 chars matching [a-z0-9][a-z0-9._-]*), stored in local sandbox metadata.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 63))]
+    name: Option<String>,
     /// Optional isolation type: "microvm" (default) or "container" (enrolled containerd worker; isolated nano Ubuntu, no fallback).
     #[cfg(feature = "containers")]
     isolation: Option<String>,
@@ -151,6 +155,11 @@ impl Provision {
         if !key_valid(&self.request_id) || !(15..=3600).contains(&self.ttl) {
             return Err(
                 "Expected a fresh 32-digit lowercase hex request_id and 15–3600 seconds".into(),
+            );
+        }
+        if self.name.as_deref().is_some_and(|n| !valid_cell_name(n)) {
+            return Err(
+                "Invalid Cell name: use 1..=63 characters matching [a-z0-9][a-z0-9._-]*".into(),
             );
         }
         let image = match self.image.as_deref().unwrap_or("ubuntu") {
@@ -309,10 +318,14 @@ async fn read(remote: &Remote, path: &str) -> Result<Value, String> {
         .header("host", NAME)
         .body(Full::new(Bytes::new()))
         .map_err(|_| MISMATCH)?;
-    remote
-        .send(req, 15)
-        .await
-        .map_err(|_| "Cannot confirm the runner inventory or Cell status".into())
+    remote.send(req, 15).await.map_err(|status| {
+        if status == hyper::StatusCode::NOT_FOUND {
+            let id = path.strip_prefix("/v1/cells/").unwrap_or(path);
+            err_cell_not_found(id)
+        } else {
+            "Cannot confirm the runner inventory or Cell status".into()
+        }
+    })
 }
 
 impl Session {
@@ -407,7 +420,7 @@ impl Session {
 
     async fn bind(&self, remote: &Remote, id: &str) -> Result<Session, String> {
         if !job::valid_id(id) {
-            return Err(MISMATCH.into());
+            return Err(err_cell_not_found(id));
         }
         let (inventory, me) = self.inventory_with_account(remote).await?;
         self.bind_owned(id, inventory, &me)
@@ -418,7 +431,7 @@ impl Session {
             .cells
             .into_iter()
             .find(|row| row.id == id)
-            .ok_or(MISMATCH)?;
+            .ok_or_else(|| err_cell_not_found(id))?;
         let network = self.network_policy(me);
         let dir = self.dir.join(id);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -460,41 +473,55 @@ impl Session {
         if !self.multi() {
             return verified(v, name, ttl);
         }
+        check_terminal_state(v)?;
         let resources = Resources {
-            vcpu: serde_json::from_value(v["vcpu"].clone()).map_err(|_| MISMATCH)?,
-            memory_mib: serde_json::from_value(v["memory_mib"].clone()).map_err(|_| MISMATCH)?,
-            disk_gib: serde_json::from_value::<u32>(v["disk_mib"].clone()).map_err(|_| MISMATCH)?
+            vcpu: serde_json::from_value(v["vcpu"].clone())
+                .map_err(|_| err_configuration_changed("vcpu field missing or invalid"))?,
+            memory_mib: serde_json::from_value(v["memory_mib"].clone())
+                .map_err(|_| err_configuration_changed("memory_mib field missing or invalid"))?,
+            disk_gib: serde_json::from_value::<u32>(v["disk_mib"].clone())
+                .map_err(|_| err_configuration_changed("disk_mib field missing or invalid"))?
                 / 1024,
         };
-        resources.validate()?;
+        resources
+            .validate()
+            .map_err(|_| err_configuration_changed("resources outside runner bounds"))?;
         let image = v["image"]
             .as_str()
             .filter(|i| matches!(*i, "busybox" | "ubuntu:24.04"))
-            .ok_or(MISMATCH)?;
+            .ok_or_else(|| err_configuration_changed("image drifted"))?;
         if v.get("trust").is_some_and(|t| t != "private")
             || v.get("arch")
                 .is_some_and(|a| !matches!(a.as_str(), Some("amd64" | "arm64")))
             || v["disk_mib"] != resources.disk_gib * 1024
         {
-            return Err(MISMATCH.into());
+            return Err(err_configuration_changed(
+                "host trust, architecture or disk size drifted",
+            ));
         }
         let mut cell = identity(v, name, ttl, true)?;
         if matches!(cell.network.as_str(), "internet" | "project")
             && (image != "ubuntu:24.04" || v.get("arch").is_some_and(|a| a != "amd64"))
         {
-            return Err(MISMATCH.into());
+            return Err(err_configuration_changed(
+                "network mode incompatible with image or architecture",
+            ));
         }
         cell.resources = Some(resources);
         #[cfg(feature = "containers")]
         if let Some(iso) = v.get("isolation") {
             let Some(iso_str) = iso.as_str() else {
-                return Err(MISMATCH.into());
+                return Err(err_configuration_changed("isolation field invalid"));
             };
             match iso_str {
                 "container" => {
-                    let raw = serde_json::to_vec(v.get("provider").ok_or(MISMATCH)?)
-                        .map_err(|_| MISMATCH)?;
-                    let provider = cells_core::container::Provider::parse(&raw).ok_or(MISMATCH)?;
+                    let raw = serde_json::to_vec(
+                        v.get("provider")
+                            .ok_or_else(|| err_configuration_changed("missing provider"))?,
+                    )
+                    .map_err(|_| err_configuration_changed("invalid provider"))?;
+                    let provider = cells_core::container::Provider::parse(&raw)
+                        .ok_or_else(|| err_configuration_changed("invalid provider"))?;
                     if cell.resources
                         != Some(Resources {
                             vcpu: 1,
@@ -502,7 +529,9 @@ impl Session {
                             disk_gib: provider.limits.scratch_mib / 1024,
                         })
                     {
-                        return Err(MISMATCH.into());
+                        return Err(err_configuration_changed(
+                            "container limits drifted from resources",
+                        ));
                     }
                     cell.isolation = Some("container".into());
                     cell.limits = Some(provider.limits);
@@ -510,7 +539,7 @@ impl Session {
                 "microvm" => {
                     cell.isolation = Some("microvm".into());
                 }
-                _ => return Err(MISMATCH.into()),
+                _ => return Err(err_configuration_changed("unexpected isolation type")),
             }
         }
         Ok(cell)
@@ -560,13 +589,28 @@ impl Session {
             return Err(MISMATCH.into());
         };
         let v = read(remote, &format!("/v1/cells/{id}")).await?;
+        check_terminal_state(&v)?;
         // Some workers omit placement on status. A qualified operation
         // still needs the controller to verify the assigned private site.
-        if v["id"] != *id || arch.is_some_and(|a| v.get("arch").is_some_and(|v| v != a)) {
-            return Err(MISMATCH.into());
+        if v["id"] != *id {
+            return Err(err_configuration_changed("cell id mismatch"));
         }
-        let ttl = serde_json::from_value(v["max_run_seconds"].clone()).map_err(|_| MISMATCH)?;
-        self.verify_reply(&v, name, ttl)
+        if arch.is_some_and(|a| v.get("arch").is_some_and(|v| v != a)) {
+            return Err(err_configuration_changed("host architecture drifted"));
+        }
+        let ttl = serde_json::from_value(v["max_run_seconds"].clone())
+            .map_err(|_| err_configuration_changed("max_run_seconds missing or invalid"))?;
+        let mut cell = self.verify_reply(&v, name, ttl)?;
+        cell.name = self.local_name(&cell.id);
+        Ok(cell)
+    }
+
+    fn attach_local_names(&self, inventory: &mut Inventory) {
+        for item in &mut inventory.cells {
+            if let Some(display_name) = self.local_name(&item.id) {
+                item.name = display_name;
+            }
+        }
     }
 }
 
@@ -623,10 +667,12 @@ impl Cells {
         Parameters(filter): Parameters<Filter>,
     ) -> Result<Json<Inventory>, String> {
         let s = self.sandbox()?;
-        s.inventory(&self.controller)
+        let mut inventory = s
+            .inventory(&self.controller)
             .await?
-            .filter(&s.runner, filter)
-            .map(Json)
+            .filter(&s.runner, filter)?;
+        s.attach_local_names(&mut inventory);
+        Ok(Json(inventory))
     }
 
     #[tool(
@@ -659,7 +705,7 @@ impl Cells {
             .sandbox()?
             .bind(&self.controller, &input.cell_id)
             .await?;
-        let _lock = s.lock()?;
+        let _lock = s.lock().await?;
         s.current(&self.controller).await.map(Json)
     }
 
@@ -816,7 +862,7 @@ impl Cells {
     ) -> Result<Json<Cell>, String> {
         let session = self.sandbox()?;
         input.validate()?;
-        let _lock = session.lock()?;
+        let _lock = session.lock().await?;
         let (inventory, me) = session.inventory_with_account(&self.controller).await?;
         let (key, name, spec, resources) =
             input.launch(&session.runner, session.network_policy(&me))?;
@@ -839,7 +885,13 @@ impl Cells {
         )
         .await
         .map_err(String::from)?;
-        let cell = session.verify_create(&result, &name, input.ttl, &spec, &resources)?;
+        let mut cell = session.verify_create(&result, &name, input.ttl, &spec, &resources)?;
+        if let Some(display_name) = input.name {
+            session
+                .save_local_name(&cell.id, &display_name)
+                .map_err(|_| UNCERTAIN)?;
+            cell.name = Some(display_name);
+        }
         session
             .record(&format!("receipt-{key}.json"), &cell)
             .map_err(|_| UNCERTAIN)?;
@@ -1752,4 +1804,69 @@ fn recover_only_the_matching_confirmed_launch() {
     assert!(placement_matches(&spec, &spec));
     assert!(!placement_matches(&json!({"arch":"arm64"}), &spec));
     assert!(!placement_matches(&json!({"trust":"other"}), &spec));
+}
+
+#[cfg(test)]
+#[test]
+fn named_cell_validates_stays_local_and_appears_in_metadata() {
+    let dir = env::temp_dir().join(format!("compute-named-{}", job::key().unwrap()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let runner = Session {
+        dir: dir.clone(),
+        runner: "test".into(),
+        scope: Scope::Runner,
+    };
+
+    // Valid name accepted by Provision, but wire /v1/cells spec still uses sandbox-<12hex>.
+    let req_id = "5".repeat(32);
+    let provision: Provision = serde_json::from_value(json!({
+        "request_id": req_id,
+        "ttl": 300,
+        "name": "build-api_1.0"
+    }))
+    .unwrap();
+    let (key, wire_name, spec, _) = provision.launch("test", RunnerNetwork::None).unwrap();
+    assert_eq!(spec["name"], wire_name);
+    assert!(wire_name.starts_with("sandbox-"));
+    assert_ne!(spec["name"], "build-api_1.0");
+
+    // Invalid names rejected before any network call.
+    for bad in ["", "-bad", "BadName", "a/b", "ctrl\nname", &"a".repeat(64)] {
+        let bad_p: Provision = serde_json::from_value(json!({
+            "request_id": req_id,
+            "ttl": 300,
+            "name": bad
+        }))
+        .unwrap();
+        assert!(bad_p.validate().is_err(), "{bad:?}");
+    }
+
+    // Stored locally and attached on list_cells and bound cell lookup.
+    let cell_id = format!("c-{}", "b".repeat(32));
+    runner.save_local_name(&cell_id, "build-api_1.0").unwrap();
+    assert_eq!(
+        runner.local_name(&cell_id).as_deref(),
+        Some("build-api_1.0")
+    );
+
+    let mut inv = Inventory::parse(json!({
+        "cells": [{
+            "id": cell_id,
+            "name": format!("sandbox-{}", &key[..12]),
+            "request_id": key
+        }]
+    }))
+    .unwrap();
+    runner.attach_local_names(&mut inv);
+    assert_eq!(inv.cells[0].name, "build-api_1.0");
+
+    // Missing Cell in bind_owned returns distinct cell_not_found error.
+    let missing_id = format!("c-{}", "c".repeat(32));
+    let me = json!({"principal":"test","role":"runner","kind":"service","max_cells":3,"file_transfer":"chunks-v1"});
+    let err = runner.bind_owned(&missing_id, inv, &me).err().unwrap();
+    let parsed: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(parsed["code"], "cell_not_found");
+    assert_eq!(parsed["cell_id"], missing_id);
+
+    fs::remove_dir_all(dir).unwrap();
 }

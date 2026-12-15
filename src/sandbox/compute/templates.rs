@@ -123,6 +123,7 @@ impl Template {
             vcpu: None,
             memory_mib: None,
             disk_gib: None,
+            name: None,
             #[cfg(feature = "containers")]
             isolation: None,
         }
@@ -158,6 +159,7 @@ fn checked(value: Value) -> Result<Assessment, String> {
     }
     let assessment: Assessment = serde_json::from_value(value).map_err(|_| INVALID)?;
     if (assessment.decision == Decision::Fits) != assessment.reasons.is_empty()
+        || (assessment.decision == Decision::Fits && assessment.policy_reason.is_some())
         || !assessment.reasons.windows(2).all(|w| w[0] < w[1])
     {
         return Err(INVALID.into());

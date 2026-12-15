@@ -34,11 +34,19 @@ trap '' TERM
 awk '{print $1,$22}' "/proc/$$/stat" >"$d/session"
 : >"$d/ready"
 requested=0
+killed=0
 while kill -0 "$child" 2>/dev/null; do
     if [ -e "$d/stop" ]; then
         requested=1
         kill -TERM -- "-$$" || :
-        sleep 1
+        for n in {1..20}; do
+            kill -0 "$child" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "$child" 2>/dev/null; then
+            killed=1
+            kill -KILL "$child" 2>/dev/null || :
+        fi
         break
     fi
     sleep 0.2
@@ -47,6 +55,13 @@ done
 # The supervisor itself ignores TERM. A process that detaches is outside
 # this contract and may prevent graceful shutdown.
 if [ "$requested" = 1 ]; then
+    if [ "$killed" = 1 ]; then
+        printf 'killed 137 SIGKILL\n' >"$d/exit_info"
+    else
+        code=0
+        wait "$child" || code=$?
+        printf 'terminated %s\n' "$code" >"$d/exit_info"
+    fi
     result=stopped
 else
     result=0

@@ -277,7 +277,7 @@ impl Session {
         if !self.multi() {
             return Err(MISMATCH.into());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, input.generation).await?;
         // The first write claims the same persistent ID as exec and
         // upload_file, even if the agent reconnects in a fresh directory.
@@ -370,7 +370,7 @@ impl Session {
         if !self.multi() {
             return Err(MISMATCH.into());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, input.generation).await?;
         guard(&cell)?;
         let key = job::key().map_err(|_| JOURNAL)?;
@@ -459,6 +459,7 @@ mod tests {
     fn cell() -> Cell {
         Cell {
             id: ID.into(),
+            name: None,
             generation: 1,
             state: "running".into(),
             image: "busybox".into(),

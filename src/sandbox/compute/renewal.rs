@@ -381,7 +381,7 @@ impl Cells {
             return Err(INVALID.into());
         }
         let remote = &self.controller;
-        let _runner_lock = runner.lock().map_err(|_| RECOVER)?;
+        let _runner_lock = runner.lock().await.map_err(|_| RECOVER)?;
         let before = source.current(runner, remote).await?;
         let at = now();
         if !change.reviewed(&before, at) {
@@ -392,7 +392,7 @@ impl Cells {
                 .bind(remote, &before.policy.cell_id)
                 .await
                 .map_err(|_| TARGET)?;
-            let lock = bound.lock().map_err(|_| TARGET)?;
+            let lock = bound.lock().await.map_err(|_| TARGET)?;
             let live = super::read(remote, &format!("/v1/cells/{}", before.policy.cell_id))
                 .await
                 .map_err(|_| TARGET)?;
@@ -436,7 +436,7 @@ impl Cells {
         Parameters(_): Parameters<Args<Empty>>,
     ) -> Result<Json<Status>, String> {
         let (source, runner) = Source::from_tools(&self.tools)?;
-        let _lock = runner.lock().map_err(|_| UNAVAILABLE)?;
+        let _lock = runner.lock().await.map_err(|_| UNAVAILABLE)?;
         source.current(runner, &self.controller).await.map(Json)
     }
 
@@ -914,7 +914,7 @@ mod tests {
                 dir: dir.clone(),
                 ..session(Scope::Runner)
             };
-            let _lock = runner.lock().unwrap();
+            let _lock = runner.try_lock_now().unwrap();
             change.record(&runner, current)
         };
 

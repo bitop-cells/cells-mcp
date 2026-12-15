@@ -559,7 +559,7 @@ impl Session {
         if !self.multi() {
             return Err(MISMATCH.into());
         }
-        let _lock = self.lock()?;
+        let _lock = self.lock().await?;
         let cell = self.running(remote, req.generation).await?;
         let now = now_secs()?;
         self.verify_terminal_cell(&cell, &req.cell_id, req.generation, now)?;
@@ -643,6 +643,7 @@ mod tests {
     ) -> Cell {
         Cell {
             id: CELL_ID.into(),
+            name: None,
             generation,
             state: state.into(),
             image: image.into(),

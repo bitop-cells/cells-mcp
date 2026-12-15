@@ -338,6 +338,7 @@ async fn fixed_routes_send_only_the_reviewed_fields_and_put_the_key_in_the_heade
 fn start_requires_the_same_running_cell_generation_lease_and_authority() {
     let cell = Cell {
         id: CELL.into(),
+        name: None,
         generation: 1,
         expires_at: 200,
         state: "running".into(),
@@ -461,7 +462,7 @@ fn durable_claims_block_reused_keys_and_replays_with_fresh_keys() {
             dir: dir.clone(),
             ..session(Scope::Runner)
         };
-        let _lock = runner.lock().unwrap();
+        let _lock = runner.try_lock_now().unwrap();
         change.record(&runner, current)
     };
     record(start(), &approved()).unwrap();

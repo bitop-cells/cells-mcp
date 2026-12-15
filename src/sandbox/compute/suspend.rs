@@ -382,7 +382,7 @@ impl Cells {
         Parameters(args): Parameters<Args<StatusInput>>,
     ) -> Result<Json<Record>, String> {
         let runner = self.suspend_runner()?;
-        let _lock = runner.lock().map_err(|_| UNAVAILABLE)?;
+        let _lock = runner.lock().await.map_err(|_| UNAVAILABLE)?;
         self.fetch_suspend_status(runner, &args.0.cell_id)
             .await
             .map(Json)
@@ -404,7 +404,7 @@ impl Cells {
         let input = args.0;
         let req = input.request()?;
         let runner = self.suspend_runner()?;
-        let _lock = runner.lock().map_err(|_| RECOVER)?;
+        let _lock = runner.lock().await.map_err(|_| RECOVER)?;
         let before = self.fetch_suspend_status(runner, &input.cell_id).await?;
         if !input.can_apply(&before, &runner.runner, now_secs()) {
             return Err(CONFLICT.into());
@@ -442,7 +442,7 @@ impl Cells {
         let input = args.0;
         let req = input.request()?;
         let runner = self.suspend_runner()?;
-        let _lock = runner.lock().map_err(|_| RECOVER)?;
+        let _lock = runner.lock().await.map_err(|_| RECOVER)?;
         let before = self.fetch_suspend_status(runner, &input.cell_id).await?;
         if !input.can_apply(&before, &runner.runner, now_secs()) {
             return Err(CONFLICT.into());
@@ -797,7 +797,7 @@ mod tests {
             dir: dir.clone(),
             ..session(Scope::Runner)
         };
-        let _lock = runner.lock().unwrap();
+        let _lock = runner.try_lock_now().unwrap();
 
         // First suspend claim succeeds.
         runner

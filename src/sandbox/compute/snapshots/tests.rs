@@ -70,6 +70,7 @@ fn select_input() -> SelectInput {
 fn cell() -> Cell {
     Cell {
         id: CELL.into(),
+        name: None,
         generation: 2,
         state: "stopped".into(),
         image: "ubuntu:24.04".into(),

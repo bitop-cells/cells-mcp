@@ -344,13 +344,13 @@ impl Cells {
             .bind(remote, &intent.approval.cell_id)
             .await
             .map_err(|_| TARGET)?;
-        let _cell_lock = bound.lock().map_err(|_| TARGET)?;
+        let _cell_lock = bound.lock().await.map_err(|_| TARGET)?;
         let cell = bound
             .current_compute_on(remote, Some("arm64"))
             .await
             .map_err(|_| TARGET)?;
         intent.check_cell(&bound, &cell)?;
-        let _runner_lock = runner.lock().map_err(|_| TARGET)?;
+        let _runner_lock = runner.lock().await.map_err(|_| TARGET)?;
         source.current(remote).await.map_err(|_| TARGET)?;
         let report = source
             .status(remote, &intent.approval.approval_id)
@@ -379,7 +379,7 @@ impl Cells {
         Parameters(args): Parameters<Args<ResultInput>>,
     ) -> Result<Json<Report>, String> {
         let (runner, source) = self.secret_source()?;
-        let _lock = runner.lock().map_err(|_| UNAVAILABLE)?;
+        let _lock = runner.lock().await.map_err(|_| UNAVAILABLE)?;
         runner
             .authorize(&self.controller)
             .await

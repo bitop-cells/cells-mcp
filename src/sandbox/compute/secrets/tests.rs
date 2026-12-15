@@ -201,6 +201,7 @@ fn result_input_rejects_positional_duplicate_and_extra_arguments_without_echo() 
 fn only_the_owned_running_isolated_boot_with_the_exact_lease_matches() {
     let cell = Cell {
         id: CELL.into(),
+        name: None,
         generation: 1,
         state: "running".into(),
         image: "ubuntu:24.04".into(),

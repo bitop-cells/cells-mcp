@@ -299,6 +299,7 @@ impl<'a> Launch<'a> {
             vcpu: None,
             memory_mib: None,
             disk_gib: None,
+            name: None,
             #[cfg(feature = "containers")]
             isolation: None,
         };
@@ -430,7 +431,7 @@ impl Cells {
         Parameters(_): Parameters<Args<Empty>>,
     ) -> Result<Json<Slot>, String> {
         let (runner, source) = self.snapshot_source(None)?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         runner.authorize(&self.controller).await?;
         source.current(&self.controller).await.map(Json)
     }
@@ -451,12 +452,12 @@ impl Cells {
         let input = args.0;
         let (runner, source) = self.snapshot_source(Some(&input.snapshot_id))?;
         let bound = runner.bind(&self.controller, &input.cell_id).await?;
-        let _cell_lock = bound.lock()?;
+        let _cell_lock = bound.lock().await?;
         let cell = bound
             .current_compute_on(&self.controller, Some("arm64"))
             .await?;
         let save = input.save(&bound, &cell)?;
-        let _runner_lock = runner.lock()?;
+        let _runner_lock = runner.lock().await?;
         // Cell status omits attachments. Check the reserved volume when opted
         // in. The controller must enforce detachment atomically on every save.
         #[cfg(feature = "volumes")]
@@ -485,7 +486,7 @@ impl Cells {
     ) -> Result<Json<Slot>, String> {
         let input = args.0;
         let (runner, source) = self.snapshot_source(Some(&input.snapshot_id))?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         runner.authorize(&self.controller).await?;
         self.change_snapshot(
             runner,
@@ -511,7 +512,7 @@ impl Cells {
     ) -> Result<Json<Cell>, String> {
         let input = args.0;
         let (runner, source) = self.snapshot_source(Some(&input.snapshot_id))?;
-        let _lock = runner.lock()?;
+        let _lock = runner.lock().await?;
         let (inventory, me) = runner.inventory_with_account(&self.controller).await?;
         let current = source.current(&self.controller).await?;
         let launch = Launch::claim(

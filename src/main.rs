@@ -21,7 +21,7 @@ mod workspace;
 use cells_core::{
     api_client::{NAME, Remote},
     compute::label,
-    preview::{Assessment, Preview},
+    preview::{Assessment, Class, Constraint, PolicyReason, Preview},
 };
 use http_body_util::Full;
 use hyper::{Request, body::Bytes};
@@ -64,10 +64,48 @@ fn request(spec: &Preview) -> Result<Request<Full<Bytes>>, String> {
         .map_err(|_| "Invalid request".into())
 }
 
+fn enrich_assessment(mut assessment: Assessment, spec: &Preview) -> Assessment {
+    if assessment.policy_reason.is_none() {
+        if assessment.reasons.contains(&Constraint::RunnerPolicy) {
+            if !matches!(spec.class, Class::Nano | Class::Micro) {
+                assessment.policy_reason = Some(PolicyReason::ClassNotAllowed);
+                if assessment.detail.is_none() {
+                    assessment.detail = Some(
+                        "Requested class is not allowed for this runner policy (use nano or micro)."
+                            .into(),
+                    );
+                }
+            } else if spec.ttl > 3600 {
+                assessment.policy_reason = Some(PolicyReason::TtlExceedsLimit);
+                if assessment.detail.is_none() {
+                    assessment.detail = Some(format!(
+                        "Requested TTL {}s exceeds runner max TTL of 3600s. Reduce ttl to 3600 seconds or less.",
+                        spec.ttl
+                    ));
+                }
+            } else if assessment.detail.is_none() {
+                assessment.detail = Some(
+                    "Blocked by runner policy (runner may be paused or request exceeds policy limits)."
+                        .into(),
+                );
+            }
+        } else if assessment.reasons.contains(&Constraint::QuotaExceeded) {
+            assessment.policy_reason = Some(PolicyReason::QuotaExhausted);
+            if assessment.detail.is_none() {
+                assessment.detail = Some(
+                    "Runner active Cell quota is exhausted. Delete an existing Cell before launching another."
+                        .into(),
+                );
+            }
+        }
+    }
+    assessment
+}
+
 #[tool_router]
 impl Cells {
     #[tool(
-        description = "Check whether a private, network-disabled microVM fits this runner's policy, quota and observed capacity. Advisory only. No names are checked, resources reserved or Cells started. Unknown means inventory is incomplete.",
+        description = "Check whether a private, network-disabled microVM fits this runner's policy, quota and observed capacity. Advisory only. No names are checked, resources reserved or Cells started. Blocked responses include policy_reason and detail when a policy or quota limit applies. Unknown means inventory is incomplete.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -80,9 +118,9 @@ impl Cells {
         Parameters(spec): Parameters<Preview>,
     ) -> Result<Json<Assessment>, String> {
         let value = self.assess_placement(request(&spec)?).await?;
-        serde_json::from_value(value)
-            .map(Json)
-            .map_err(|_| "Invalid controller assessment".into())
+        let assessment: Assessment =
+            serde_json::from_value(value).map_err(|_| "Invalid controller assessment")?;
+        Ok(Json(enrich_assessment(assessment, &spec)))
     }
 }
 
@@ -755,5 +793,64 @@ mod tests {
         for forbidden in ["suspend_cell", "wake_cell", "cell_suspend_status"] {
             assert!(!tools.iter().any(|t| t.name == forbidden), "{forbidden}");
         }
+    }
+
+    #[test]
+    fn preview_assessment_surfaces_policy_reason_and_detail() {
+        let spec_ttl = Preview {
+            class: Class::Micro,
+            image: cells_core::preview::Image::Ubuntu,
+            ttl: 7200,
+        };
+        // Controller-provided policy_reason & detail are preserved verbatim.
+        let from_controller: Assessment = serde_json::from_value(json!({
+            "decision": "blocked",
+            "reasons": ["runner_policy"],
+            "policy_reason": "ttl_exceeds_limit",
+            "detail": "Requested TTL 7200s exceeds runner max TTL of 3600s."
+        }))
+        .unwrap();
+        let preserved = enrich_assessment(from_controller, &spec_ttl);
+        assert_eq!(preserved.policy_reason, Some(PolicyReason::TtlExceedsLimit));
+        assert_eq!(
+            preserved.detail.as_deref(),
+            Some("Requested TTL 7200s exceeds runner max TTL of 3600s.")
+        );
+
+        // Older controller omitting policy_reason still yields specific guidance.
+        let legacy_ttl =
+            enrich_assessment(Assessment::blocked(Constraint::RunnerPolicy), &spec_ttl);
+        assert_eq!(
+            legacy_ttl.policy_reason,
+            Some(PolicyReason::TtlExceedsLimit)
+        );
+        assert!(legacy_ttl.detail.as_deref().unwrap().contains("3600"));
+
+        let spec_class = Preview {
+            class: Class::Large,
+            image: cells_core::preview::Image::Ubuntu,
+            ttl: 300,
+        };
+        let legacy_class =
+            enrich_assessment(Assessment::blocked(Constraint::RunnerPolicy), &spec_class);
+        assert_eq!(
+            legacy_class.policy_reason,
+            Some(PolicyReason::ClassNotAllowed)
+        );
+        assert!(legacy_class.detail.is_some());
+
+        let legacy_quota =
+            enrich_assessment(Assessment::blocked(Constraint::QuotaExceeded), &spec_class);
+        assert_eq!(
+            legacy_quota.policy_reason,
+            Some(PolicyReason::QuotaExhausted)
+        );
+        assert!(legacy_quota.detail.is_some());
+
+        // Output schema exposes policy_reason and detail.
+        let tools = Tools::default().router().list_all();
+        let preview_out = json!(tools[0].output_schema);
+        assert!(preview_out["properties"].get("policy_reason").is_some());
+        assert!(preview_out["properties"].get("detail").is_some());
     }
 }

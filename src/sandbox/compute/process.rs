@@ -60,6 +60,144 @@ struct Accepted {
     accepted: bool,
 }
 
+#[derive(Serialize, schemars::JsonSchema, Debug, PartialEq, Eq)]
+struct StopResult {
+    process_id: String,
+    /// Request accepted in the guest. Use read_process to inspect remaining output if needed.
+    accepted: bool,
+    /// Process exit code when available (0..=255; 128 + signal when exited by signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u8>,
+    /// Signal name (e.g. "SIGTERM", "SIGKILL") or numeric signal when terminated by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    /// Structured exit reason: "terminated", "killed", "exited", or "already_exited".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_reason: Option<String>,
+}
+
+fn signal_from_exit_code(code: u8) -> Option<String> {
+    if code <= 128 {
+        return None;
+    }
+    let sig = code - 128;
+    let name = match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        other => return Some(other.to_string()),
+    };
+    Some(name.to_owned())
+}
+
+fn parse_exit_info(line: &str) -> Result<(Option<u8>, Option<String>, String), String> {
+    let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        ["killed", code_str, sig]
+            if !sig.is_empty()
+                && sig.len() <= 16
+                && sig
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+        {
+            let code = code_str.parse::<u8>().map_err(|_| FAILED)?;
+            Ok((Some(code), Some((*sig).to_owned()), "killed".into()))
+        }
+        ["terminated", code_str] => {
+            let code = code_str.parse::<u8>().map_err(|_| FAILED)?;
+            let signal = signal_from_exit_code(code).or_else(|| Some("SIGTERM".into()));
+            Ok((Some(code), signal, "terminated".into()))
+        }
+        _ => Err(FAILED.into()),
+    }
+}
+
+fn stop_command(d: &str) -> String {
+    format!(
+        r#"set -e
+cd {d}
+test -e ready
+if test -f result; then
+    printf 'already\n'
+    head -c 12 result
+    if test -f exit_info; then head -c 48 exit_info; fi
+    exit 0
+fi
+touch stop
+for n in {{1..30}}; do
+    if test -f result; then
+        printf 'stopped\n'
+        head -c 12 result
+        if test -f exit_info; then head -c 48 exit_info; fi
+        exit 0
+    fi
+    sleep 0.05
+done
+printf 'stopping\n'"#
+    )
+}
+
+fn parse_stop_reply(process_id: String, raw: &str) -> Result<StopResult, String> {
+    if !raw.ends_with('\n') {
+        return Err(FAILED.into());
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    match lines.as_slice() {
+        ["stopping"] => Ok(StopResult {
+            process_id,
+            accepted: true,
+            exit_code: None,
+            signal: None,
+            exit_reason: None,
+        }),
+        [kind @ ("already" | "stopped"), result, rest @ ..] if rest.len() <= 1 => {
+            let info = rest.first().copied();
+            let (exit_code, signal, reason) = if *result == "stopped" {
+                if let Some(line) = info {
+                    parse_exit_info(line)?
+                } else {
+                    (None, Some("SIGTERM".into()), "terminated".into())
+                }
+            } else {
+                let code = result.parse::<u8>().map_err(|_| FAILED)?;
+                let signal = signal_from_exit_code(code);
+                let reason = match code {
+                    137 => "killed",
+                    143 => "terminated",
+                    c if c > 128 => "terminated",
+                    _ => "exited",
+                };
+                (Some(code), signal, reason.into())
+            };
+            let exit_reason = if *kind == "already" {
+                "already_exited".into()
+            } else {
+                reason
+            };
+            Ok(StopResult {
+                process_id,
+                accepted: true,
+                exit_code,
+                signal,
+                exit_reason: Some(exit_reason),
+            })
+        }
+        _ => Err(FAILED.into()),
+    }
+}
+
 #[derive(Serialize, schemars::JsonSchema, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -318,25 +456,18 @@ exit 1"#
     }
 
     #[tool(
-        description = "Request termination of a guest process group with a one-second grace period. Use a fresh command_id and read_process to check the result. End detached descendants separately before stopping the Cell.",
+        description = "Request termination of a guest process group with a one-second grace period, returning structured exit_code, signal, and exit_reason when available. Use a fresh command_id and read_process to inspect remaining output. End detached descendants separately before stopping the Cell.",
         annotations(destructive_hint = true)
     )]
     async fn stop_process(
         &self,
         Parameters(i): Parameters<Stop>,
-    ) -> Result<Json<Accepted>, String> {
+    ) -> Result<Json<StopResult>, String> {
         let d = location(i.generation, &i.process_id)?;
-        self.process_command(
-            &i.cell_id,
-            i.generation,
-            i.command_id,
-            format!("cd {d} && test -e ready && test ! -e result && touch stop"),
-        )
-        .await?;
-        Ok(Json(Accepted {
-            process_id: i.process_id,
-            accepted: true,
-        }))
+        let raw = self
+            .process_command(&i.cell_id, i.generation, i.command_id, stop_command(&d))
+            .await?;
+        parse_stop_reply(i.process_id, &raw).map(Json)
     }
 }
 
@@ -399,6 +530,102 @@ mod tests {
             "256\n1200\n\n2\n\n",
         ] {
             assert!(p.frame(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn stop_process_parses_exit_code_signal_and_reason() {
+        let cmd = stop_command("/work/.cells-1-app");
+        assert!(cmd.len() <= 1024 && !cmd.contains('\0'));
+
+        // Graceful SIGTERM termination.
+        let term = parse_stop_reply("app".into(), "stopped\nstopped\nterminated 143\n").unwrap();
+        assert_eq!(
+            term,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: Some(143),
+                signal: Some("SIGTERM".into()),
+                exit_reason: Some("terminated".into()),
+            }
+        );
+
+        // Escalated SIGKILL after grace period.
+        let killed =
+            parse_stop_reply("app".into(), "stopped\nstopped\nkilled 137 SIGKILL\n").unwrap();
+        assert_eq!(
+            killed,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: Some(137),
+                signal: Some("SIGKILL".into()),
+                exit_reason: Some("killed".into()),
+            }
+        );
+
+        // Process exited cleanly on its own right as stop ran.
+        let exited = parse_stop_reply("app".into(), "stopped\n0\n").unwrap();
+        assert_eq!(
+            exited,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: Some("exited".into()),
+            }
+        );
+
+        // Process had already exited before stop_process was called.
+        let already = parse_stop_reply("app".into(), "already\n0\n").unwrap();
+        assert_eq!(
+            already,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: Some(0),
+                signal: None,
+                exit_reason: Some("already_exited".into()),
+            }
+        );
+
+        // Process already exited by numeric/uncommon signal (signal 30 -> 158).
+        let already_sig = parse_stop_reply("app".into(), "already\n158\n").unwrap();
+        assert_eq!(
+            already_sig,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: Some(158),
+                signal: Some("30".into()),
+                exit_reason: Some("already_exited".into()),
+            }
+        );
+
+        // Still stopping after short wait window.
+        let stopping = parse_stop_reply("app".into(), "stopping\n").unwrap();
+        assert_eq!(
+            stopping,
+            StopResult {
+                process_id: "app".into(),
+                accepted: true,
+                exit_code: None,
+                signal: None,
+                exit_reason: None,
+            }
+        );
+
+        // Malformed replies rejected.
+        for bad in [
+            "",
+            "stopped\nstopped",
+            "unknown\n0\n",
+            "stopped\n999\n",
+            "stopped\nstopped\nbadinfo\n",
+        ] {
+            assert!(parse_stop_reply("app".into(), bad).is_err(), "{bad:?}");
         }
     }
 }
