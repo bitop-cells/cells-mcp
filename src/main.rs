@@ -127,6 +127,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "snapshots")]
+    snapshot: Option<sandbox::SnapshotSource>,
     #[cfg(feature = "volumes")]
     volume: Option<sandbox::VolumeSource>,
     #[cfg(feature = "cache")]
@@ -146,6 +148,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "snapshots")]
+            snapshot: None,
             #[cfg(feature = "volumes")]
             volume: None,
             #[cfg(feature = "cache")]
@@ -182,6 +186,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "snapshots")]
+                let tools = if self.snapshot.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::snapshot_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "volumes")]
                 let tools = if self.volume.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::volume_tools()
@@ -296,6 +306,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(project::worker::Shutdown::install)
         .transpose()?;
     let principal = env::var("CELLS_RUNNER_PRINCIPAL")?;
+    #[cfg(feature = "snapshots")]
+    let snapshot = sandbox::SnapshotSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "volumes")]
     let volume = sandbox::VolumeSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "templates")]
@@ -346,6 +358,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "snapshots")]
+        snapshot,
         #[cfg(feature = "volumes")]
         volume,
         #[cfg(feature = "cache")]
@@ -360,6 +374,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..tools
     };
+    #[cfg(feature = "snapshots")]
+    if let Some(source) = &tools.snapshot {
+        if !tools
+            .sandbox
+            .as_ref()
+            .is_some_and(|session| source.allowed(session))
+        {
+            return Err("Expected the configured snapshot runner".into());
+        }
+        source.current(&controller).await?;
+    }
     #[cfg(feature = "volumes")]
     if let Some(source) = &tools.volume {
         if !tools
@@ -492,6 +517,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "snapshots")]
+                    snapshot: None,
                     #[cfg(feature = "volumes")]
                     volume: None,
                     #[cfg(feature = "cache")]

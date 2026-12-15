@@ -293,6 +293,40 @@ Another change may have superseded yours. If any field differs, preserve
 the journal and have the operator reconcile the ledger and worker.
 Never replay an uncertain change under another ID.
 
+## Test agent snapshots and clones
+
+The [disposable ARM64 lab](https://github.com/bitop-cells/cells-web#verify-agent-snapshots-and-clones)
+enables `snapshots` on the controller, worker and multi-Cell launcher.
+It sets `CELLS_SNAPSHOT_ID` to the reserved `s-` ID for one dedicated
+runner. This adds four tools. Keep secrets off the entire scratch disk,
+including the writable OS. A snapshot can contain deleted file data.
+
+1. Launch Ubuntu with `arch: "arm64"`, `class: "nano"` and
+   `network: "isolated"`. Save your work, stop the Cell cleanly and
+   detach any volume. Check the generation and lease with `sandbox_status`.
+2. Read `cell_snapshot` without arguments. For an empty slot, call
+   `save_cell_snapshot` with its `snapshot_id` and `revision` plus the
+   stopped `cell_id` and `generation`. Save a fresh 32-character lowercase
+   hexadecimal `request_id` before every mutation.
+3. Review the new revision, source and expiry with `cell_snapshot`.
+   Launch each copy with `launch_cell_snapshot` using that `snapshot_id`,
+   `revision` and a new `request_id`. Each copy gets a fresh 300-second
+   lease and uses a quota slot. A stopped source still counts against quota.
+4. Delete unneeded copies separately. Call `delete_cell_snapshot` with
+   the reviewed ID, revision and a fresh request ID to release the image.
+   The 30-minute retention window limits new launches. Expiry alone leaves
+   the image on the worker.
+
+**After a missing reply**, keep the journal and stop issuing mutations.
+For save or delete, read `cell_snapshot`. Require the same snapshot,
+exactly the next revision and the original key in `last_request_id`.
+The source must match the requested Cell and generation after save or
+be `null` after deletion. For a launch, use `list_cells` with the original
+user-provided `request_id`, then check the returned ID with `sandbox_status`.
+An empty list, later revision or missing controller receipt is inconclusive.
+Never retry under either the same or a different key. Ask the operator to
+[check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

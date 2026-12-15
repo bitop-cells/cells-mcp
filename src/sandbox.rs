@@ -4,6 +4,8 @@ use super::*;
 mod compute;
 #[cfg(feature = "cache")]
 pub(crate) use compute::CacheSource;
+#[cfg(feature = "snapshots")]
+pub(crate) use compute::snapshots::Source as SnapshotSource;
 #[cfg(feature = "templates")]
 pub(crate) use compute::templates::Source as TemplateSource;
 #[cfg(feature = "volumes")]
