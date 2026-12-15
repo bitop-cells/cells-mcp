@@ -127,6 +127,8 @@ impl ServerHandler for Cells {
 // read-only unless the launcher also supplies the matching directory.
 #[derive(Default)]
 struct Tools {
+    #[cfg(feature = "cache")]
+    cache: Option<sandbox::CacheSource>,
     #[cfg(feature = "templates")]
     templates: Option<sandbox::TemplateSource>,
     #[cfg(feature = "sandbox")]
@@ -142,6 +144,8 @@ struct Tools {
 impl Tools {
     fn from_env() -> Self {
         Self {
+            #[cfg(feature = "cache")]
+            cache: None,
             #[cfg(feature = "templates")]
             templates: None,
             #[cfg(feature = "probe")]
@@ -174,6 +178,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "cache")]
+                let tools = if self.cache.as_ref().is_some_and(|c| c.allowed(session)) {
+                    tools + Cells::cache_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "templates")]
                 let tools = if self.templates.as_ref().is_some_and(|c| c.allowed(session)) {
                     tools + Cells::template_tools()
@@ -288,6 +298,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !dir.is_absolute() {
         return Err("use an absolute runner directory".into());
     }
+    #[cfg(feature = "cache")]
+    let cache = sandbox::CacheSource::configured(&principal, compute_dir.is_some(), &dir)?;
     let controller = Remote::load(dir)?;
     let me = controller
         .send(
@@ -322,6 +334,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::from_env();
     #[cfg(feature = "sandbox")]
     let tools = Tools {
+        #[cfg(feature = "cache")]
+        cache,
         #[cfg(feature = "templates")]
         templates,
         sandbox: match compute_dir {
@@ -453,6 +467,8 @@ mod tests {
         for probe in [false, true] {
             for workspace in [false, true] {
                 let cfg = Tools {
+                    #[cfg(feature = "cache")]
+                    cache: None,
                     #[cfg(feature = "templates")]
                     templates: None,
                     probe_dir: probe.then(|| "/probe".into()),

@@ -160,6 +160,102 @@ when the result is empty. Reconcile the reservation with the operator.
 To change the catalog, review and pin the new file, restart the launcher
 and list the templates again. Existing Cells keep their original leases.
 
+## Test a private dependency cache
+
+A dedicated runner can reuse a small file after deleting the Cell it
+came from. Build the launcher with `cargo build --locked --features cache`
+in a disposable installation. Use the [dedicated runner setup](#interactive-compute-for-a-dedicated-runner)
+and isolated, running Cells. The standard build has no cache tools.
+
+### Approve the bytes
+
+Choose a nonsecret file and verify its digest against a trusted source
+outside the guest. Every agent using this runner can restore and read
+the file. Use a different runner identity, launcher account and private
+directory for each trust boundary. Keep the parent directory under
+operator control and the cache separate from the credential directory,
+compute journal and work tree. No untrusted process should be able to
+write any of these directories.
+
+For the [isolated ARM64 check](https://github.com/bitop-cells/cells-web#verify-a-private-dependency-cache),
+the file is `/usr/bin/wc` from the pinned Ubuntu Base 24.04.5 ARM64 archive.
+The following example creates a new private directory and an approval
+for one hour. Start with the trusted runner settings in your environment.
+Choose an unused absolute directory under an existing private parent.
+
+```sh
+export CELLS_DEPENDENCY_DIR="$HOME/.local/state/cells-lab/approved"
+python3 - <<'PY'
+from hashlib import sha256
+import json, os, pathlib, secrets, time
+
+store = pathlib.Path(os.environ["CELLS_DEPENDENCY_DIR"])
+identity = pathlib.Path(os.environ["CELLS_RUNNER_DIR"])
+runner = os.environ["CELLS_RUNNER_PRINCIPAL"]
+if not (store.is_absolute() and identity.is_absolute()):
+    raise SystemExit("Use absolute paths")
+now = int(time.time())
+policy = dict(
+    version=1, runner=runner, scope=secrets.token_hex(16),
+    ca_sha256=sha256((identity / "ca.der").read_bytes()).hexdigest(),
+    identity_sha256=sha256((identity / "cert.der").read_bytes()).hexdigest(),
+    issued_at=now, expires_at=now + 3600,
+    dependencies=[dict(name="word-count", size=67960,
+        sha256="6563a48d60c202eeca372277d01f6a6b1947503471548a2c96b85f13132179a0")],
+)
+data = json.dumps(policy, indent=2).encode()
+os.umask(0o077)
+store.mkdir(mode=0o700)
+with (store / "dependencies.json").open("xb") as file:
+    file.write(data)
+print(sha256(data).hexdigest())
+PY
+```
+
+Review the file and set `CELLS_DEPENDENCIES_SHA256` in the trusted launcher
+to the printed lowercase digest. Keep that pin independent of the file.
+Both settings are required. The launcher checks the original CA and runner
+certificate fingerprints and the complete approved policy on use. Keep
+the initial identity files when using scheduled certificate renewals.
+
+The policy is a regular file of at most 16 KiB. Use Unix seconds and an
+approval period of 1–86,400 seconds. Generate a new 32-digit lowercase
+hex scope for each policy. List 1–8 unique dependency labels in ascending
+order. Each file must contain 1 byte to 1 MiB. The directory holds at most
+eight verified files and 4 MiB of payload across all revisions. Allow space
+separately for the policy and the compute journal.
+
+### Save and restore
+
+1. Call `list_dependencies`. Select the exact `dependency` and `sha256`.
+2. Prepare the approved file in `/work` in the source Cell. For the
+   example, run `cp /usr/bin/wc count` in the isolated ARM64 guest.
+   Call `cache_dependency` with the pair, `cell_id`, `generation` and
+   `filename` set to `count`. A verified hit survives deletion of that Cell.
+3. Launch a clean Cell. Call `restore_dependency` with a fresh `command_id`
+   and a `target` object containing the same five fields for the new
+   destination. Choose an unused filename. The launcher checks the file
+   again in the guest. It never executes it or sets executable permission.
+4. Call `remove_cached_dependency` with the original pair to unlink the
+   launcher copy. Existing guest files remain. Approval expiry blocks
+   access and still permits this cleanup. Expiry alone does not erase data.
+
+Use one plain filename of up to 128 ASCII characters, starting with a
+letter or digit. Later characters can also be hyphens, periods and
+underscores. A transfer uses 48 KiB chunks and has at most 45 seconds,
+bounded by the original lease and approval. A write already sent can
+finish after the caller gives up. After an uncertain restore, keep the
+original journal, repeat only the identical request and verify the file.
+An unresolved receipt requires operator review. Do not switch journals,
+change the command ID, resend a chunk or delete a partial file to retry.
+
+Remove cached copies before changing policy. To retire the lab, stop its
+launchers and inspect the private directory for old revisions or unfinished
+`.pending-` files. These count against limits or block publication. Remove
+only confirmed disposable files. Unset both cache settings before starting
+the standard launcher. No controller change or additional network access
+is required.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

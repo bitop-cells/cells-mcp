@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use rustix::fs::Mode;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},

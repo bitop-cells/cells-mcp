@@ -1,6 +1,8 @@
 //! Chunked binary transfers for one bound Cell. Offsets are fixed 48 KiB blocks
 //! as in the controller and guest helper. Each chunk claims its own
 //! deterministic request key. The journal holds digests, never file contents.
+#[cfg(feature = "cache")]
+pub(crate) mod cache;
 use super::*;
 use crate::project::hash as digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -134,6 +136,18 @@ impl UploadChunk {
         json!({"cell_id":cell.id,"generation":cell.generation,"verb":"put-chunks","name":self.name,"size":self.size,"sha256":self.sha256})
     }
 
+    // Bind the entire restore, including unfinished chunks, to the approved
+    // entry and original lease. Ordinary uploads keep their journal format.
+    fn bound_claim(&self, cell: &Cell, entry: Option<&str>) -> Value {
+        let mut claim = self.claim(cell);
+        if let Some(key) = entry {
+            claim["verb"] = json!("restore-dependency");
+            claim["entry"] = json!(key);
+            claim["expires_at"] = json!(cell.expires_at);
+        }
+        claim
+    }
+
     fn body(&self, generation: u64) -> Value {
         json!({"generation":generation,"name":self.name,"offset":self.offset,"size":self.size,"sha256":self.sha256,"data":self.data})
     }
@@ -219,14 +233,14 @@ impl Session {
                 done["next_offset"]
             ));
         }
+        let command = format!("exec-{cmd}.json");
         if let Some(prior) = self.journal(&at("put", input.offset))? {
-            return if prior == *intent {
+            return if prior == *intent && self.journal(&command)?.as_ref() == Some(claim) {
                 Ok(Step::Reconcile)
             } else {
                 Err(JOURNAL.into())
             };
         }
-        let command = format!("exec-{cmd}.json");
         if input.offset == 0 {
             // Process death after the claim but before the intent leaves
             // no possible dispatch. Resume only the identical file claim.
@@ -249,6 +263,16 @@ impl Session {
         remote: &Remote,
         input: UploadChunk,
     ) -> Result<Json<UploadedChunk>, String> {
+        self.checked_upload(remote, input, None, |_| Ok(())).await
+    }
+
+    async fn checked_upload(
+        &self,
+        remote: &Remote,
+        input: UploadChunk,
+        restore: Option<&str>,
+        guard: impl Fn(&Cell) -> Result<(), String>,
+    ) -> Result<Json<UploadedChunk>, String> {
         let bytes = input.check()?;
         if !self.multi() {
             return Err(MISMATCH.into());
@@ -264,9 +288,33 @@ impl Session {
         };
         let chunk_sha256 = digest(&bytes);
         let intent = json!({"key":key,"cell_id":cell.id,"generation":cell.generation,"name":input.name,"offset":input.offset,"size":input.size,"sha256":input.sha256,"chunk_sha256":chunk_sha256});
-        let step = self.plan(&input, &input.claim(&cell), &intent)?;
+        guard(&cell)?;
+        let claim = input.bound_claim(&cell, restore);
+        // A whole-file cache restore can resume an interrupted sequence.
+        // Skip only offsets for which this exact write has a valid receipt.
+        if restore.is_some()
+            && let Some(done) =
+                self.journal(&format!("done-{}@{}.json", input.command_id, input.offset))?
+        {
+            let expected = input.receipt(chunk_sha256, done["reconciled"] == true);
+            if self
+                .journal(&format!("exec-{}.json", input.command_id))?
+                .as_ref()
+                != Some(&claim)
+                || self
+                    .journal(&format!("put-{}@{}.json", input.command_id, input.offset))?
+                    .as_ref()
+                    != Some(&intent)
+                || serde_json::to_value(&expected).map_err(|_| JOURNAL)? != done
+            {
+                return Err(JOURNAL.into());
+            }
+            return Ok(Json(expected));
+        }
+        let step = self.plan(&input, &claim, &intent)?;
         let reconciled = matches!(step, Step::Reconcile);
         let expect = input.receipt(chunk_sha256, reconciled);
+        guard(&cell)?;
         let reply = match step {
             Step::Send => job::Guest {
                 remote,
@@ -285,7 +333,7 @@ impl Session {
             .await
             .ok()
             .filter(|r| r["id"] == cell.id)
-            .ok_or("Controller has no confirmed record of this chunk. Never resend it: upload under a new name and command_id after removing the guest's partial .cells-upload file")?,
+            .ok_or("Upload still unconfirmed. Keep the original journal. Reconcile only the identical request. Do not resend the write or delete partial data.")?,
         };
         if !confirmed(&reply, &expect) {
             return Err(UNCERTAIN.into());
@@ -295,6 +343,7 @@ impl Session {
             &expect,
         )
         .map_err(|_| UNCERTAIN)?;
+        guard(&cell)?;
         Ok(Json(expect))
     }
 
@@ -302,6 +351,15 @@ impl Session {
         &self,
         remote: &Remote,
         input: DownloadChunk,
+    ) -> Result<Json<DownloadedChunk>, String> {
+        self.checked_download(remote, input, |_| Ok(())).await
+    }
+
+    async fn checked_download(
+        &self,
+        remote: &Remote,
+        input: DownloadChunk,
+        guard: impl Fn(&Cell) -> Result<(), String>,
     ) -> Result<Json<DownloadedChunk>, String> {
         if !project::basename(&input.name)
             || !aligned(input.offset)
@@ -314,11 +372,13 @@ impl Session {
         }
         let _lock = self.lock()?;
         let cell = self.running(remote, input.generation).await?;
+        guard(&cell)?;
         let key = job::key().map_err(|_| JOURNAL)?;
         self.record(
             &format!("get-{key}.json"),
             &json!({"key":key,"cell_id":cell.id,"generation":cell.generation,"name":input.name,"offset":input.offset}),
         )?;
+        guard(&cell)?;
         let r = job::Guest {
             remote,
             id: &cell.id,
@@ -331,6 +391,7 @@ impl Session {
         )
         .await
         .map_err(String::from)?;
+        guard(&cell)?;
         decode_chunk(&r, input.offset, input.size).map(Json)
     }
 }
@@ -529,6 +590,28 @@ mod tests {
             upload(0, size, &full, &sha),
             upload(CHUNK, size, &full, &sha),
         );
+        // A pending intent alone cannot authorize a receipt lookup. A
+        // restore retains its entry ID and lease even on a reconnect.
+        let mut restore = upload(0, 1, b"x", &digest(b"x"));
+        restore.command_id = "recover".into();
+        let original = restore.bound_claim(&cell(), Some("key-one"));
+        let pending = intent(&restore);
+        s.record("put-recover@0.json", &pending).unwrap();
+        assert!(s.plan(&restore, &original, &pending).is_err());
+        s.record("exec-recover.json", &original).unwrap();
+        assert!(matches!(
+            s.plan(&restore, &original, &pending),
+            Ok(Step::Reconcile)
+        ));
+        let mut later = cell();
+        later.expires_at += 1;
+        for other in [
+            restore.bound_claim(&cell(), None),
+            restore.bound_claim(&cell(), Some("key-two")),
+            restore.bound_claim(&later, Some("key-one")),
+        ] {
+            assert!(s.plan(&restore, &other, &pending).is_err());
+        }
         // A later chunk cannot run ahead of its predecessor.
         s.record(&format!("exec-{}.json", a.command_id), &a.claim(&cell()))
             .unwrap();
@@ -539,6 +622,10 @@ mod tests {
             Ok(Step::Send)
         ));
         // An unconfirmed chunk may only reconcile with identical arguments.
+        assert!(
+            s.plan(&a, &a.bound_claim(&cell(), Some("key-one")), &intent(&a))
+                .is_err()
+        );
         assert!(matches!(
             s.plan(&a, &a.claim(&cell()), &intent(&a)),
             Ok(Step::Reconcile)

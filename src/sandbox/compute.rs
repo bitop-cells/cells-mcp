@@ -1,6 +1,8 @@
 //! Multi-Cell mode. A private directory holds operation intents. Authority and
 //! discovery come exclusively from fresh reads over the runner's mTLS session.
 mod binary;
+#[cfg(feature = "cache")]
+pub(crate) use binary::cache::Source as CacheSource;
 mod connections;
 #[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 mod grant;
@@ -9,6 +11,8 @@ mod inspect;
 mod lifecycle;
 #[cfg(feature = "member")]
 mod member;
+#[cfg(any(feature = "cache", feature = "templates"))]
+mod pinned;
 #[cfg(feature = "previews")]
 mod previews;
 mod process;

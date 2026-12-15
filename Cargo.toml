@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+cache = ["sandbox", "rustix/process"]
 templates = ["sandbox"]
 lifecycle = ["sandbox"]
 member = ["sandbox"]
