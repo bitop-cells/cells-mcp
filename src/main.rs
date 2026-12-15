@@ -163,6 +163,10 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "lifecycle")]
+                if session.is_lifecycle_runner() {
+                    return tools + Cells::lifecycle_tools();
+                }
                 return tools;
             }
             return tools + Cells::sandbox_router();

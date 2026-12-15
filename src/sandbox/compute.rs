@@ -2,9 +2,11 @@
 //! discovery come exclusively from fresh reads over the runner's mTLS session.
 mod binary;
 mod connections;
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "lifecycle"))]
 mod grant;
 mod inspect;
+#[cfg(feature = "lifecycle")]
+mod lifecycle;
 #[cfg(feature = "member")]
 mod member;
 #[cfg(feature = "previews")]
@@ -733,7 +735,8 @@ impl Cells {
 const COMPUTE_TOOL_COUNT: usize = 24
     + cfg!(feature = "terminal") as usize
     + 2 * cfg!(feature = "previews") as usize
-    + 2 * cfg!(feature = "member") as usize;
+    + 2 * cfg!(feature = "member") as usize
+    + 2 * cfg!(feature = "lifecycle") as usize;
 
 #[cfg(test)]
 mod tests {
@@ -776,6 +779,8 @@ mod tests {
             ("revoke_app_preview", cfg!(feature = "previews")),
             ("share_cell_access", cfg!(feature = "member")),
             ("revoke_cell_access", cfg!(feature = "member")),
+            ("approve_cell_action", cfg!(feature = "lifecycle")),
+            ("revoke_cell_action", cfg!(feature = "lifecycle")),
         ] {
             assert_eq!(tools.iter().any(|t| t.name == name), enabled, "{name}");
         }
@@ -805,6 +810,10 @@ mod tests {
                 "share_cell_access" => "cell_id",
                 #[cfg(feature = "member")]
                 "revoke_cell_access" => "access_id",
+                #[cfg(feature = "lifecycle")]
+                "approve_cell_action" => "cell_id",
+                #[cfg(feature = "lifecycle")]
+                "revoke_cell_action" => "approval_id",
                 _ => panic!("unexpected route"),
             };
             assert!(

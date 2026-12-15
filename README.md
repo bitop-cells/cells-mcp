@@ -84,6 +84,30 @@ The normal pilot still exposes 24 tools.
 
 Revocation cannot recall files already displayed or undo commands.
 
+## Testing one approved Cell action
+
+The [isolated lifecycle test](https://github.com/bitop-cells/cells-web#verify-approved-cell-actions)
+adds two tools to a multi-Cell launcher compiled with `lifecycle`.
+Neither tool is in the standard compute build. Use an isolated Ubuntu
+24.04 Cell and a runner linked to the intended member.
+
+1. Read `sandbox_status`. Save the exact ID, generation and expiry.
+   Back up any files the member needs before offering deletion.
+2. Generate a fresh 32-character lowercase hexadecimal `request_id`.
+   Call `approve_cell_action` with that ID, `cell_id`, `generation`,
+   `ttl_seconds` from 15 to 120 and one `action`. Offer `stop` on a
+   running Cell, or `start` or `delete` on a stopped Cell.
+3. The member reviews and confirms in **My work**. The approval ID
+   equals your request ID. Creating the approval leaves the Cell as it is.
+4. To withdraw an unused approval, call `revoke_cell_action` with its
+   `approval_id` and a different fresh `request_id`. This works from a
+   fresh launcher even when you lost the approval reply.
+
+Never replay an uncertain request. If withdrawal is unconfirmed, assume
+the offer can still be used until it expires. Check status and quota.
+The original lease keeps running while the Cell is stopped. A restart
+changes the generation, so check it again before sending commands.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

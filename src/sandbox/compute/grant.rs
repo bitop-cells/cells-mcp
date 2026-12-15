@@ -1,4 +1,4 @@
-//! Shared helpers for runner-scoped member grants (app previews and Cell access).
+//! Shared helpers for runner-scoped grants and lifecycle approvals.
 use super::*;
 use hyper::StatusCode;
 use serde::de::DeserializeOwned;
@@ -81,8 +81,44 @@ pub(super) fn expiry_valid(expires_at: u64, ttl_seconds: u64, lease_expiry: u64,
     now > 0 && expires_at > now && expires_at <= latest && expires_at <= lease_expiry
 }
 
+// Member access and app previews always require a running Cell.
+#[cfg(any(feature = "member", feature = "previews"))]
 impl Session {
     pub(super) fn verify_isolated_ubuntu_cell(
+        &self,
+        cell: &Cell,
+        cell_id: &str,
+        generation: u64,
+        now: u64,
+        isolated_error: &'static str,
+    ) -> Result<(), String> {
+        if cell.state != "running" {
+            return Err(MISMATCH.into());
+        }
+        self.verify_isolated_ubuntu_lease(cell, cell_id, generation, now, isolated_error)
+    }
+
+    pub(super) fn record_grant_intent(
+        &self,
+        prefix: &'static str,
+        id_field: &'static str,
+        grant_id: &str,
+        request_id: &str,
+        journal_error: &'static str,
+    ) -> Result<(), String> {
+        self.record_grant_operation(
+            prefix,
+            id_field,
+            "share",
+            grant_id,
+            request_id,
+            journal_error,
+        )
+    }
+}
+
+impl Session {
+    pub(super) fn verify_isolated_ubuntu_lease(
         &self,
         cell: &Cell,
         cell_id: &str,
@@ -94,7 +130,6 @@ impl Session {
             || cell.id != cell_id
             || !(1..=MAX_SAFE_INT).contains(&generation)
             || cell.generation != generation
-            || cell.state != "running"
             || now == 0
             || cell.expires_at <= now
         {
@@ -107,11 +142,12 @@ impl Session {
     }
 
     // One create-only namespace at runner scope. Revocation needs neither a
-    // local share receipt nor access to the original Cell's journal.
-    pub(super) fn record_grant_intent(
+    // local grant receipt nor access to the original Cell's journal.
+    pub(super) fn record_grant_operation(
         &self,
         prefix: &'static str,
         id_field: &'static str,
+        issue_action: &'static str,
         grant_id: &str,
         request_id: &str,
         journal_error: &'static str,
@@ -120,7 +156,7 @@ impl Session {
             return Err(journal_error.into());
         }
         let action = if grant_id == request_id {
-            "share"
+            issue_action
         } else {
             "revoke"
         };

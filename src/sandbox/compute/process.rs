@@ -200,7 +200,7 @@ impl Session {
             id: &cell.id,
             generation: cell.generation,
         };
-        let cmd = format!("set -- {}\n{}", cell.generation, include_str!("quiesce.sh"));
+        let cmd = cells_core::compute::quiesce_command(cell.generation);
         let reply = guest.exec(&key, &cmd).await?;
         if reply["exit_code"] != 0 || reply["output"] != "quiet\n" {
             return Err("Cell stop withheld. Check remaining processes, end detached jobs and verify status. Managed jobs may already have stopped.".into());
