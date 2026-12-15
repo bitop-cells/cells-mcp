@@ -11,7 +11,8 @@ use std::{ffi::OsString, marker::PhantomData};
 
 const SUSPEND_PATH: &str = "/v1/compute/suspend";
 const WAKE_PATH: &str = "/v1/compute/wake";
-const DISABLED: &str = "CELLS_SUSPEND_ENABLED=1 requires a named multi-cell compute runner session.";
+const DISABLED: &str =
+    "CELLS_SUSPEND_ENABLED=1 requires a named multi-cell compute runner session.";
 
 pub(crate) struct Source {
     runner: String,
@@ -408,7 +409,12 @@ impl Cells {
         if !input.can_apply(&before, &runner.runner, now_secs()) {
             return Err(CONFLICT.into());
         }
-        runner.record_suspend_claim("suspend", &input.cell_id, input.generation, &input.request_id)?;
+        runner.record_suspend_claim(
+            "suspend",
+            &input.cell_id,
+            input.generation,
+            &input.request_id,
+        )?;
         let bytes = self
             .controller
             .send_exact(req, 15, 8192)
@@ -592,7 +598,11 @@ mod tests {
                 &["cell_id", "generation", "trigger", "request_id"][..],
                 false,
             ),
-            ("wake_cell", &["cell_id", "generation", "request_id"][..], false),
+            (
+                "wake_cell",
+                &["cell_id", "generation", "request_id"][..],
+                false,
+            ),
         ] {
             let tool = listed.iter().find(|t| t.name == name).unwrap();
             let hints = tool.annotations.as_ref().unwrap();
@@ -623,7 +633,14 @@ mod tests {
         assert_eq!(get.method(), "GET");
         assert_eq!(get.uri().to_string(), format!("/v1/compute/suspend/{CELL}"));
         assert_eq!(get.headers().len(), 1);
-        assert!(get.into_body().collect().await.unwrap().to_bytes().is_empty());
+        assert!(
+            get.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
 
         let sus = SuspendInput {
             cell_id: CELL.into(),
@@ -783,7 +800,9 @@ mod tests {
         let _lock = runner.lock().unwrap();
 
         // First suspend claim succeeds.
-        runner.record_suspend_claim("suspend", CELL, 1, REQ1).unwrap();
+        runner
+            .record_suspend_claim("suspend", CELL, 1, REQ1)
+            .unwrap();
         // Same request_id rejected.
         assert_eq!(
             runner
@@ -814,7 +833,9 @@ mod tests {
             RECOVER
         );
         // After generation advances to 2, fresh suspend claim for generation 2 succeeds.
-        runner.record_suspend_claim("suspend", CELL, 2, REQ3).unwrap();
+        runner
+            .record_suspend_claim("suspend", CELL, 2, REQ3)
+            .unwrap();
 
         fs::remove_dir_all(dir).unwrap();
     }
