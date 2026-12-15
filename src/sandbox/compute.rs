@@ -2,7 +2,11 @@
 //! discovery come exclusively from fresh reads over the runner's mTLS session.
 mod binary;
 mod connections;
+#[cfg(any(feature = "previews", feature = "member"))]
+mod grant;
 mod inspect;
+#[cfg(feature = "member")]
+mod member;
 #[cfg(feature = "previews")]
 mod previews;
 mod process;
@@ -726,8 +730,10 @@ impl Cells {
 }
 
 #[cfg(test)]
-const COMPUTE_TOOL_COUNT: usize =
-    24 + cfg!(feature = "terminal") as usize + 2 * cfg!(feature = "previews") as usize;
+const COMPUTE_TOOL_COUNT: usize = 24
+    + cfg!(feature = "terminal") as usize
+    + 2 * cfg!(feature = "previews") as usize
+    + 2 * cfg!(feature = "member") as usize;
 
 #[cfg(test)]
 mod tests {
@@ -768,6 +774,8 @@ mod tests {
             ("terminal_cell", cfg!(feature = "terminal")),
             ("share_app_preview", cfg!(feature = "previews")),
             ("revoke_app_preview", cfg!(feature = "previews")),
+            ("share_cell_access", cfg!(feature = "member")),
+            ("revoke_cell_access", cfg!(feature = "member")),
         ] {
             assert_eq!(tools.iter().any(|t| t.name == name), enabled, "{name}");
         }
@@ -793,6 +801,10 @@ mod tests {
                 "share_app_preview" => "cell_id",
                 #[cfg(feature = "previews")]
                 "revoke_app_preview" => "preview_id",
+                #[cfg(feature = "member")]
+                "share_cell_access" => "cell_id",
+                #[cfg(feature = "member")]
+                "revoke_cell_access" => "access_id",
                 _ => panic!("unexpected route"),
             };
             assert!(

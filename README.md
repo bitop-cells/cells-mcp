@@ -55,6 +55,29 @@ tool estimates placement and does not contact an application.
    uncertain, assume the offer remains active until expiry. A dispatched
    GET can finish and an image already seen cannot be recalled.
 
+## Testing a short file or terminal session
+
+The optional `member` feature adds two tools in multi-Cell mode. They
+require the [isolated stack](https://github.com/bitop-cells/cells-web#verify-browser-access).
+The normal pilot still exposes 24 tools.
+
+1. Use a disposable offline Ubuntu Cell. Check its running generation with
+   `sandbox_status`. Get explicit approval before exposing its contents.
+2. Generate a fresh 32-character lowercase hex `request_id`. Call
+   `share_cell_access` with that ID, `cell_id`, `generation`,
+   `ttl_seconds` from 15 to 120, and `access`. Choose `files` to inspect
+   files under `/work`. Choose `terminal` only when the linked member
+   should also have a root shell in the guest.
+3. The linked member opens **Cells** and chooses **Browse files** or
+   **Open terminal**. The lease and login can shorten the session.
+4. To withdraw access, call `revoke_cell_access` with the original share
+   request ID as `access_id` and a fresh `request_id`. This also works
+   from a fresh launcher after a lost share reply. Never repeat a share
+   to confirm its outcome. Assume access remains possible until expiry
+   if withdrawal is uncertain.
+
+Revocation cannot recall files already displayed or undo commands.
+
 ## Interactive compute for a dedicated runner
 
 Build with `cargo build --release --locked --features sandbox`. A trusted

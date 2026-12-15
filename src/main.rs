@@ -161,6 +161,8 @@ impl Tools {
                 let tools = tools + Cells::terminal_tools();
                 #[cfg(feature = "previews")]
                 let tools = tools + Cells::preview_tools();
+                #[cfg(feature = "member")]
+                let tools = tools + Cells::member_tools();
                 return tools;
             }
             return tools + Cells::sandbox_router();

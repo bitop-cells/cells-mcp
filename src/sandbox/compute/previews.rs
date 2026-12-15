@@ -1,12 +1,17 @@
 //! One-use app previews for a linked member. The controller binds the recipient.
 //! Both mutations use the caller's key unchanged, so even a lost share reply
 //! leaves the caller with the ID needed to revoke it.
+use super::grant::{
+    MAX_SAFE_INT, ObjectArgs, decode_object, expiry_valid, now_secs,
+    post_error as grant_post_error, post_request, revoked_schema,
+};
 use super::*;
 use hyper::StatusCode;
-use serde::de::DeserializeOwned;
 
 const SHARE_INPUT: &str = "Expected a valid cell_id, positive generation, port 1024-65535 excluding 3128, ttl_seconds 5-60 and a fresh 32-character lowercase hex request_id.";
 const REVOKE_INPUT: &str = "Expected the original preview_id and a distinct fresh request_id, both 32-character lowercase hex.";
+const PREVIEW_ISOLATED: &str =
+    "App previews require an isolated Ubuntu 24.04 Cell with network none.";
 const PREVIEW_JOURNAL: &str = "App preview journal unavailable or request_id already recorded. Never replay a request. If a share reply is missing, call revoke_app_preview with the original share request_id as preview_id and a fresh request_id.";
 const SHARE_UNCERTAIN: &str = "App preview share unconfirmed. Never retry the share. Call revoke_app_preview with the original share request_id as preview_id and a fresh request_id.";
 const REVOKE_UNCERTAIN: &str = "App preview revocation unconfirmed. Never replay the request. Treat the preview as active until expiry.";
@@ -18,33 +23,6 @@ fn port_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "maximum": 65535,
         "not": {"const": 3128}
     })
-}
-
-fn revoked_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({"type": "boolean", "const": true})
-}
-
-// Serde can also decode a struct from a positional array. Require named fields
-// and discard decoder diagnostics, which can contain untrusted field values.
-fn decode_object<T: DeserializeOwned>(value: Value) -> Option<T> {
-    if !value.is_object() {
-        return None;
-    }
-    serde_json::from_value(value).ok()
-}
-
-#[derive(schemars::JsonSchema)]
-#[schemars(transparent)]
-struct PreviewArgs<T>(T);
-
-impl<'de, T: DeserializeOwned> Deserialize<'de> for PreviewArgs<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)
-            .ok()
-            .and_then(decode_object)
-            .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("Invalid app preview fields or types"))
-    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -108,44 +86,14 @@ struct RevokedPreview {
     revoked: bool,
 }
 
-fn post_request(
-    path: &'static str,
-    request_id: &str,
-    body: Value,
-) -> Result<Request<Full<Bytes>>, String> {
-    let body = serde_json::to_vec(&body).map_err(|_| "Invalid app preview request")?;
-    Request::post(path)
-        .header("host", NAME)
-        .header("idempotency-key", request_id)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|_| "Invalid app preview request".into())
-}
-
 fn post_error(status: StatusCode, uncertain: &'static str) -> String {
-    match status.as_u16() {
-        400 | 422 => "Controller rejected app preview input.",
-        401 | 403 => "Controller denied this app preview request.",
-        404 | 405 => "App preview or endpoint unavailable.",
-        409 => "App preview state or request_id conflict. Never replay the request.",
-        429 => "App preview rate limit exceeded. Do not replay the request.",
-        _ => uncertain,
-    }
-    .into()
-}
-
-fn now_secs() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs())
-        .filter(|&now| now > 0)
+    grant_post_error("app preview", "App preview", status, uncertain)
 }
 
 impl ShareAppPreview {
     fn request(&self) -> Result<Request<Full<Bytes>>, String> {
         if !job::valid_id(&self.cell_id)
-            || !(1..=9_007_199_254_740_991).contains(&self.generation)
+            || !(1..=MAX_SAFE_INT).contains(&self.generation)
             || self.port < 1024
             || self.port == 3128
             || !(5..=60).contains(&self.ttl_seconds)
@@ -162,6 +110,7 @@ impl ShareAppPreview {
                 "port": self.port,
                 "ttl_seconds": self.ttl_seconds,
             }),
+            "Invalid app preview request",
         )
     }
 
@@ -172,19 +121,12 @@ impl ShareAppPreview {
         now: u64,
     ) -> Result<SharedPreview, String> {
         let reply: SharedPreview = decode_object(value).ok_or(SHARE_UNCERTAIN)?;
-        let latest = now
-            .checked_add(self.ttl_seconds)
-            .and_then(|expiry| expiry.checked_add(5))
-            .ok_or(SHARE_UNCERTAIN)?;
         if reply.request_id != self.request_id
             || reply.preview_id != self.request_id
             || reply.cell_id != self.cell_id
             || reply.generation != self.generation
             || reply.port != self.port
-            || now == 0
-            || reply.expires_at <= now
-            || reply.expires_at > latest
-            || reply.expires_at > lease_expiry
+            || !expiry_valid(reply.expires_at, self.ttl_seconds, lease_expiry, now)
         {
             return Err(SHARE_UNCERTAIN.into());
         }
@@ -204,6 +146,7 @@ impl RevokeAppPreview {
             "/v1/compute/previews/revoke",
             &self.request_id,
             json!({"preview_id": self.preview_id}),
+            "Invalid app preview request",
         )
     }
 
@@ -226,45 +169,23 @@ impl Session {
         input: &ShareAppPreview,
         now: u64,
     ) -> Result<(), String> {
-        if !matches!(&self.scope, Scope::Cell { id, .. } if id == &input.cell_id)
-            || cell.id != input.cell_id
-            || input.generation == 0
-            || cell.generation != input.generation
-            || cell.state != "running"
-            || now == 0
-            || cell.expires_at <= now
-        {
-            return Err(MISMATCH.into());
-        }
-        if cell.image != "ubuntu:24.04" || cell.network != "none" {
-            return Err(
-                "App previews require an isolated Ubuntu 24.04 Cell with network none.".into(),
-            );
-        }
-        Ok(())
+        self.verify_isolated_ubuntu_cell(
+            cell,
+            &input.cell_id,
+            input.generation,
+            now,
+            PREVIEW_ISOLATED,
+        )
     }
 
-    // One create-only namespace at runner scope. Revocation needs neither a
-    // local share receipt nor access to the original Cell's journal.
     fn record_preview_intent(&self, preview_id: &str, request_id: &str) -> Result<(), String> {
-        if !key_valid(preview_id) || !key_valid(request_id) {
-            return Err(PREVIEW_JOURNAL.into());
-        }
-        let action = if preview_id == request_id {
-            "share"
-        } else {
-            "revoke"
-        };
-        self.record(
-            &format!("preview-{request_id}.json"),
-            &json!({
-                "runner": self.runner,
-                "action": action,
-                "preview_id": preview_id,
-                "request_id": request_id,
-            }),
+        self.record_grant_intent(
+            "preview",
+            "preview_id",
+            preview_id,
+            request_id,
+            PREVIEW_JOURNAL,
         )
-        .map_err(|_| PREVIEW_JOURNAL.into())
     }
 }
 
@@ -282,7 +203,7 @@ impl Cells {
     )]
     async fn share_app_preview(
         &self,
-        Parameters(args): Parameters<PreviewArgs<ShareAppPreview>>,
+        Parameters(args): Parameters<ObjectArgs<ShareAppPreview>>,
     ) -> Result<Json<SharedPreview>, String> {
         let input = args.0;
         let req = input.request()?;
@@ -315,7 +236,7 @@ impl Cells {
     )]
     async fn revoke_app_preview(
         &self,
-        Parameters(args): Parameters<PreviewArgs<RevokeAppPreview>>,
+        Parameters(args): Parameters<ObjectArgs<RevokeAppPreview>>,
     ) -> Result<Json<RevokedPreview>, String> {
         let input = args.0;
         let req = input.request()?;
@@ -339,6 +260,7 @@ impl Cells {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+    use serde::de::DeserializeOwned;
     use std::os::unix::fs::DirBuilderExt;
 
     const CELL_ID: &str = "c-0123456789abcdef0123456789abcdef";
@@ -370,7 +292,7 @@ mod tests {
     }
 
     fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
-        serde_json::from_value::<PreviewArgs<T>>(value)
+        serde_json::from_value::<ObjectArgs<T>>(value)
             .map(|args| args.0)
             .map_err(|error| error.to_string())
     }
