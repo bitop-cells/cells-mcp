@@ -77,6 +77,10 @@ fn cell() -> Cell {
         expires_at: now().unwrap() + 300,
         max_run_seconds: 300,
         resources: Some(NANO),
+        #[cfg(feature = "containers")]
+        isolation: None,
+        #[cfg(feature = "containers")]
+        limits: None,
     }
 }
 

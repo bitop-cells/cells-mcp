@@ -6,12 +6,16 @@ mod compute;
 pub(crate) use compute::CacheSource;
 #[cfg(feature = "events")]
 pub(crate) use compute::events::Source as EventSource;
+#[cfg(feature = "renewal")]
+pub(crate) use compute::renewal::Source as RenewalSource;
 #[cfg(feature = "schedules")]
 pub(crate) use compute::schedules::Source as ScheduleSource;
 #[cfg(feature = "secrets")]
 pub(crate) use compute::secrets::Source as SecretSource;
 #[cfg(feature = "snapshots")]
 pub(crate) use compute::snapshots::Source as SnapshotSource;
+#[cfg(feature = "suspend")]
+pub(crate) use compute::suspend::Source as SuspendSource;
 #[cfg(feature = "templates")]
 pub(crate) use compute::templates::Source as TemplateSource;
 #[cfg(feature = "volumes")]
@@ -53,6 +57,12 @@ struct Cell {
     max_run_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resources: Option<compute::Resources>,
+    #[cfg(feature = "containers")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isolation: Option<String>,
+    #[cfg(feature = "containers")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limits: Option<cells_core::container::Limits>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,6 +168,10 @@ fn identity(v: &Value, name: &str, ttl: u32, multi: bool) -> Result<Cell, String
         expires_at,
         max_run_seconds: ttl,
         resources: None,
+        #[cfg(feature = "containers")]
+        isolation: None,
+        #[cfg(feature = "containers")]
+        limits: None,
     })
 }
 
@@ -298,6 +312,10 @@ impl Session {
     }
 
     fn should_quiesce(&self, cell: &Cell, start: bool) -> bool {
+        #[cfg(feature = "containers")]
+        if cell.isolation.as_deref() == Some("container") {
+            return false;
+        }
         !start
             && self.multi()
             && cell.image == "ubuntu:24.04"

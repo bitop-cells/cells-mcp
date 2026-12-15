@@ -123,6 +123,8 @@ impl Template {
             vcpu: None,
             memory_mib: None,
             disk_gib: None,
+            #[cfg(feature = "containers")]
+            isolation: None,
         }
     }
 

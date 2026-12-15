@@ -299,6 +299,8 @@ impl<'a> Launch<'a> {
             vcpu: None,
             memory_mib: None,
             disk_gib: None,
+            #[cfg(feature = "containers")]
+            isolation: None,
         };
         let (key, name, spec, resources) = provision.launch(&runner.runner, policy)?;
         if let Some(row) = inventory.cells.iter().find(|c| c.request_id == key) {

@@ -650,6 +650,10 @@ mod tests {
             expires_at,
             max_run_seconds: 300,
             resources: None,
+            #[cfg(feature = "containers")]
+            isolation: None,
+            #[cfg(feature = "containers")]
+            limits: None,
         }
     }
 

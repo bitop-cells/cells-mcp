@@ -19,6 +19,8 @@ mod pinned;
 mod previews;
 mod process;
 mod projects;
+#[cfg(feature = "renewal")]
+pub(crate) mod renewal;
 #[cfg(feature = "schedules")]
 pub(crate) mod schedules;
 #[cfg(feature = "secrets")]
@@ -26,6 +28,8 @@ pub(crate) mod secrets;
 #[cfg(feature = "snapshots")]
 pub(crate) mod snapshots;
 mod streams;
+#[cfg(feature = "suspend")]
+pub(crate) mod suspend;
 #[cfg(feature = "templates")]
 pub(crate) mod templates;
 #[cfg(feature = "terminal")]
@@ -99,6 +103,9 @@ struct Provision {
     memory_mib: Option<u32>,
     #[schemars(range(min = 1, max = 4))]
     disk_gib: Option<u32>,
+    /// Optional isolation type: "microvm" (default) or "container" (enrolled containerd worker; isolated nano Ubuntu, no fallback).
+    #[cfg(feature = "containers")]
+    isolation: Option<String>,
 }
 
 impl Resources {
@@ -155,10 +162,18 @@ impl Provision {
         if !matches!(arch, "amd64" | "arm64") {
             return Err("Choose amd64 or arm64".into());
         }
+        #[cfg(feature = "containers")]
+        let container = match self.isolation.as_deref() {
+            None | Some("microvm") => false,
+            Some("container") => true,
+            Some(_) => return Err("Choose microvm or container".into()),
+        };
+        #[cfg(not(feature = "containers"))]
+        let container = false;
         let network = match self.network {
             Some(Network::Isolated) => "none",
             Some(Network::Internet) => {
-                if image != "ubuntu:24.04" || arch != "amd64" {
+                if container || image != "ubuntu:24.04" || arch != "amd64" {
                     return Err("Internet egress requires amd64 Ubuntu".into());
                 }
                 if policy != RunnerNetwork::Internet {
@@ -167,7 +182,7 @@ impl Provision {
                 "internet"
             }
             Some(Network::Project) => {
-                if image != "ubuntu:24.04" || arch != "amd64" {
+                if container || image != "ubuntu:24.04" || arch != "amd64" {
                     return Err("Project networking requires amd64 Ubuntu".into());
                 }
                 if policy != RunnerNetwork::Project {
@@ -176,17 +191,29 @@ impl Provision {
                 "project"
             }
             None => {
-                if policy == RunnerNetwork::Internet && image == "ubuntu:24.04" && arch == "amd64" {
+                if !container
+                    && policy == RunnerNetwork::Internet
+                    && image == "ubuntu:24.04"
+                    && arch == "amd64"
+                {
                     "internet"
                 } else {
                     "none"
                 }
             }
         };
-        let class = self.class.as_deref().unwrap_or("micro");
+        let class = self
+            .class
+            .as_deref()
+            .unwrap_or(if container { "nano" } else { "micro" });
         let (mem, disk) = match class {
             "nano" => (512, 1),
-            "micro" => (1024, 4),
+            "micro" if !container => (1024, 4),
+            _ if container => {
+                return Err(
+                    "Container Cells require nano class (512 MiB RAM, 1 GiB scratch)".into(),
+                );
+            }
             _ => return Err("Choose nano or micro".into()),
         };
         let resources = Resources {
@@ -195,9 +222,19 @@ impl Provision {
             disk_gib: self.disk_gib.unwrap_or(disk),
         };
         resources.validate()?;
+        if container
+            && (image != "ubuntu:24.04" || resources.memory_mib != 512 || resources.disk_gib != 1)
+        {
+            return Err(
+                "Container Cells require ubuntu, 1 vCPU, 512 MiB RAM and 1 GiB scratch".into(),
+            );
+        }
         let key = op_key(runner, "launch", &self.request_id);
         let name = format!("sandbox-{}", &key[..12]);
         let mut spec = json!({"name":name,"class":class,"image":image,"ttl":self.ttl,"network":network,"start":true,"trust":"private","arch":arch});
+        if container {
+            spec["isolation"] = json!("container");
+        }
         if self.memory_mib.is_some() {
             spec["memory"] = json!(format!("{}Mi", resources.memory_mib));
         }
@@ -448,6 +485,34 @@ impl Session {
             return Err(MISMATCH.into());
         }
         cell.resources = Some(resources);
+        #[cfg(feature = "containers")]
+        if let Some(iso) = v.get("isolation") {
+            let Some(iso_str) = iso.as_str() else {
+                return Err(MISMATCH.into());
+            };
+            match iso_str {
+                "container" => {
+                    let raw = serde_json::to_vec(v.get("provider").ok_or(MISMATCH)?)
+                        .map_err(|_| MISMATCH)?;
+                    let provider = cells_core::container::Provider::parse(&raw).ok_or(MISMATCH)?;
+                    if cell.resources
+                        != Some(Resources {
+                            vcpu: 1,
+                            memory_mib: provider.limits.memory_mib,
+                            disk_gib: provider.limits.scratch_mib / 1024,
+                        })
+                    {
+                        return Err(MISMATCH.into());
+                    }
+                    cell.isolation = Some("container".into());
+                    cell.limits = Some(provider.limits);
+                }
+                "microvm" => {
+                    cell.isolation = Some("microvm".into());
+                }
+                _ => return Err(MISMATCH.into()),
+            }
+        }
         Ok(cell)
     }
 
@@ -462,6 +527,14 @@ impl Session {
         let cell = self
             .verify_reply(result, name, ttl)
             .map_err(|_| UNCERTAIN)?;
+        #[cfg(feature = "containers")]
+        {
+            let want_container = spec.get("isolation").and_then(Value::as_str) == Some("container");
+            let got_container = cell.isolation.as_deref() == Some("container");
+            if want_container != got_container {
+                return Err(UNCERTAIN.into());
+            }
+        }
         if cell.generation != 1
             || cell.state != "running"
             || !placement_matches(result, spec)

@@ -345,6 +345,10 @@ fn start_requires_the_same_running_cell_generation_lease_and_authority() {
         network: "none".into(),
         max_run_seconds: 120,
         resources: None,
+        #[cfg(feature = "containers")]
+        isolation: None,
+        #[cfg(feature = "containers")]
+        limits: None,
     };
     let check = |s: &Session, c: &Cell| matches_cell(&source(), &plan(), s, c);
     assert!(check(&bound(), &cell));

@@ -137,12 +137,16 @@ impl ServerHandler for Cells {
 struct Tools {
     #[cfg(feature = "events")]
     events: Option<sandbox::EventSource>,
+    #[cfg(feature = "renewal")]
+    renewal: Option<sandbox::RenewalSource>,
     #[cfg(feature = "schedules")]
     schedules: Option<sandbox::ScheduleSource>,
     #[cfg(feature = "secrets")]
     secrets: Option<sandbox::SecretSource>,
     #[cfg(feature = "snapshots")]
     snapshot: Option<sandbox::SnapshotSource>,
+    #[cfg(feature = "suspend")]
+    suspend: Option<sandbox::SuspendSource>,
     #[cfg(feature = "volumes")]
     volume: Option<sandbox::VolumeSource>,
     #[cfg(feature = "cache")]
@@ -164,12 +168,16 @@ impl Tools {
         Self {
             #[cfg(feature = "events")]
             events: None,
+            #[cfg(feature = "renewal")]
+            renewal: None,
             #[cfg(feature = "schedules")]
             schedules: None,
             #[cfg(feature = "secrets")]
             secrets: None,
             #[cfg(feature = "snapshots")]
             snapshot: None,
+            #[cfg(feature = "suspend")]
+            suspend: None,
             #[cfg(feature = "volumes")]
             volume: None,
             #[cfg(feature = "cache")]
@@ -206,6 +214,12 @@ impl Tools {
                 let tools = tools + Cells::preview_tools();
                 #[cfg(feature = "member")]
                 let tools = tools + Cells::member_tools();
+                #[cfg(feature = "suspend")]
+                let tools = if self.suspend.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::suspend_tools()
+                } else {
+                    tools
+                };
                 #[cfg(feature = "events")]
                 let tools = if self.events.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::event_tools()
@@ -215,6 +229,12 @@ impl Tools {
                 #[cfg(feature = "schedules")]
                 let tools = if self.schedules.as_ref().is_some_and(|v| v.allowed(session)) {
                     tools + Cells::schedule_tools()
+                } else {
+                    tools
+                };
+                #[cfg(feature = "renewal")]
+                let tools = if self.renewal.as_ref().is_some_and(|v| v.allowed(session)) {
+                    tools + Cells::renewal_tools()
                 } else {
                     tools
                 };
@@ -374,6 +394,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Recurring work requires a schedules build and dedicated compute launcher".into(),
         );
     }
+    if env::var_os("CELLS_RENEWAL_POLICY_ID").is_some()
+        && (!cfg!(feature = "renewal")
+            || launch != Mode::Local
+            || env::var_os("CELLS_COMPUTE_DIR").is_none())
+    {
+        return Err("Lease renewal requires a renewal build and dedicated compute launcher".into());
+    }
+    if env::var_os("CELLS_SUSPEND_ENABLED").is_some()
+        && (!cfg!(feature = "suspend")
+            || launch != Mode::Local
+            || env::var_os("CELLS_COMPUTE_DIR").is_none())
+    {
+        return Err(
+            "Suspend and wake require a suspend build and dedicated compute launcher".into(),
+        );
+    }
     #[cfg(feature = "sandbox")]
     let sandbox_dir = env::var_os("CELLS_SANDBOX_DIR").map(PathBuf::from);
     #[cfg(feature = "sandbox")]
@@ -407,10 +443,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let events = sandbox::EventSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "schedules")]
     let schedules = sandbox::ScheduleSource::configured(&principal, compute_dir.is_some())?;
+    #[cfg(feature = "renewal")]
+    let renewal = sandbox::RenewalSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "secrets")]
     let secrets = sandbox::SecretSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "snapshots")]
     let snapshot = sandbox::SnapshotSource::configured(&principal, compute_dir.is_some())?;
+    #[cfg(feature = "suspend")]
+    let suspend = sandbox::SuspendSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "volumes")]
     let volume = sandbox::VolumeSource::configured(&principal, compute_dir.is_some())?;
     #[cfg(feature = "templates")]
@@ -465,10 +505,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         events,
         #[cfg(feature = "schedules")]
         schedules,
+        #[cfg(feature = "renewal")]
+        renewal,
         #[cfg(feature = "secrets")]
         secrets,
         #[cfg(feature = "snapshots")]
         snapshot,
+        #[cfg(feature = "suspend")]
+        suspend,
         #[cfg(feature = "volumes")]
         volume,
         #[cfg(feature = "cache")]
@@ -499,6 +543,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .filter(|s| source.allowed(s))
             .ok_or("Expected the configured recurring check runner")?;
+        source.current(session, &controller).await?;
+    }
+    #[cfg(feature = "renewal")]
+    if let Some(source) = &tools.renewal {
+        let session = tools
+            .sandbox
+            .as_ref()
+            .filter(|s| source.allowed(s))
+            .ok_or("Expected the configured lease renewal runner")?;
         source.current(session, &controller).await?;
     }
     #[cfg(feature = "secrets")]
@@ -653,12 +706,16 @@ mod tests {
                 let cfg = Tools {
                     #[cfg(feature = "events")]
                     events: None,
+                    #[cfg(feature = "renewal")]
+                    renewal: None,
                     #[cfg(feature = "schedules")]
                     schedules: None,
                     #[cfg(feature = "secrets")]
                     secrets: None,
                     #[cfg(feature = "snapshots")]
                     snapshot: None,
+                    #[cfg(feature = "suspend")]
+                    suspend: None,
                     #[cfg(feature = "volumes")]
                     volume: None,
                     #[cfg(feature = "cache")]
@@ -690,5 +747,13 @@ mod tests {
             Some(true)
         );
         assert!(tools[0].output_schema.is_some());
+    }
+    #[cfg(not(feature = "suspend"))]
+    #[test]
+    fn default_build_never_exposes_suspend_tools() {
+        let tools = Tools::default().router().list_all();
+        for forbidden in ["suspend_cell", "wake_cell", "cell_suspend_status"] {
+            assert!(!tools.iter().any(|t| t.name == forbidden), "{forbidden}");
+        }
     }
 }

@@ -208,6 +208,10 @@ fn only_the_owned_running_isolated_boot_with_the_exact_lease_matches() {
         expires_at: 170,
         max_run_seconds: 120,
         resources: None,
+        #[cfg(feature = "containers")]
+        isolation: None,
+        #[cfg(feature = "containers")]
+        limits: None,
     };
     let request = intent();
     let owner = bound(CELL);

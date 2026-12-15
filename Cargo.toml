@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [features]
+containers = ["sandbox", "terminal", "cells-core/containers"]
+renewal = ["sandbox", "cells-core/renewal"]
+suspend = ["sandbox", "cells-core/suspend"]
 schedules = ["sandbox", "cells-core/schedules"]
 events = ["sandbox", "cells-core/events"]
 handoff = ["dep:getrandom", "dep:sha2", "dep:schemars", "dep:serde", "dep:rustix", "rustix/process", "cells-core/handoff"]
