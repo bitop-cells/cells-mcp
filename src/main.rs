@@ -1,5 +1,11 @@
 //! The launcher selects either a local tool server or a private task executor.
 //! Opt-in tools send guest code to the controller. They never run it locally.
+#[cfg(any(feature = "handoff", feature = "project-reader"))]
+mod credentials;
+#[cfg(feature = "handoff")]
+mod handoff;
+#[cfg(any(feature = "handoff", feature = "workspace", feature = "probe"))]
+mod intent;
 #[cfg(any(feature = "probe", feature = "workspace"))]
 mod job;
 #[cfg(feature = "probe")]
@@ -285,6 +291,27 @@ fn mode(args: &[String], selected: Option<&str>) -> Result<Mode, &'static str> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "handoff")]
+    if args == ["handoff"] {
+        if env::vars_os().any(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CELLS_")
+                && !matches!(
+                    name.as_ref(),
+                    "CELLS_HANDOFF_DIR"
+                        | "CELLS_HANDOFF_JOURNAL"
+                        | "CELLS_HANDOFF_BINDING"
+                        | "CELLS_HANDOFF_ROLE"
+                        | "CELLS_API_ADDRESS"
+                )
+        }) {
+            return Err("Use a separate handoff launcher".into());
+        }
+        return handoff::serve().await;
+    }
+    if env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CELLS_HANDOFF_")) {
+        return Err("Handoff settings require a handoff launcher".into());
+    }
     #[cfg(feature = "project-reader")]
     if args == ["project-reader"] {
         if env::vars_os().any(|(name, _)| {

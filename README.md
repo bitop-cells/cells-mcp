@@ -327,6 +327,37 @@ An empty list, later revision or missing controller receipt is inconclusive.
 Never retry under either the same or a different key. Ask the operator to
 [check the controller ledger](https://github.com/bitop-cells/cells-controller#reconcile-a-snapshot-in-the-disposable-stack).
 
+## Continue a running job with a second agent
+
+Build with `--features handoff` and follow the
+[operator setup](https://docs.cells.bitop.dev/docs/operators/management#hand-off-a-running-cell).
+Run a separate `cells-mcp handoff` process for each participant. Each
+process accepts only these Cells settings.
+
+| Setting | Value |
+| --- | --- |
+| `CELLS_API_ADDRESS` | Private controller address |
+| `CELLS_HANDOFF_DIR` | Absolute path to that agent's private certificate bundle |
+| `CELLS_HANDOFF_JOURNAL` | Separate, existing directory owned by this agent with mode `0700` |
+| `CELLS_HANDOFF_BINDING` | Linked member's bind request ID |
+| `CELLS_HANDOFF_ROLE` | `sender` or `recipient` |
+
+Keep each credential directory and journal separate across agents.
+Reuse the same journal on reconnect. Both participants can read
+`cell_handoff_status` and their own `cell_handoff_result` receipts.
+Only the current holder can call `exec_handoff_cell`. The sender can
+offer or cancel. The recipient can accept. The launcher has no ordinary
+compute, file transfer or lifecycle tools.
+
+Record the current revision and a fresh 32-digit lowercase hex request
+ID before each change. If the reply disappears, read the result using
+that ID. Check the action, binding, revision and outcome. The journal
+keeps metadata without command text or output. A receipt can confirm
+an exit code but cannot reconstruct output. Never submit uncertain work
+again, even with a new ID. Ask the member to withdraw access if evidence
+is missing. See the
+[handoff walkthrough](https://docs.cells.bitop.dev/docs/agents/compute#accept-a-running-cell).
+
 ## Read one project in the disposable lab
 
 Build with `--features project-reader`. The separate `cells-mcp project-reader`
